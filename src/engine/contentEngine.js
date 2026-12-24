@@ -727,7 +727,7 @@ export function buildOutputSubtitleCues({ parsedTranscript, segments, selectedDu
       id: `cue-${cues.length + 1}`,
       start: Number(Math.max(idx === 0 ? 5 : segStart, segStart).toFixed(2)),
       end: Number(segEnd.toFixed(2)),
-      text: `${seg.label} — (ketuk untuk isi subtitle atau dikte)`,
+      text: `${seg.label || seg.role || `Segmen ${idx + 1}`} — (ketuk untuk isi subtitle atau dikte)`,
       source: 'Struktur',
     });
   });

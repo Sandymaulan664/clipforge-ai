@@ -6,21 +6,14 @@ import AnalysisView from './components/AnalysisView';
 import PreviewView from './components/PreviewView';
 import ExportView from './components/ExportView';
 import { probeDeviceCapabilities } from './engine/deviceCheck';
+import { analyzeReferenceVideo } from './engine/videoAnalyzer';
 import {
-  analyzeAudioTrack,
-  analyzeReferenceVideo,
-  analyzeVisualFrames,
-  readVideoMetadata,
-} from './engine/videoAnalyzer';
-import {
-  autoDetectContentProfile,
   buildEditorialPackage,
   buildOutputSubtitleCues,
   checkOriginalityAndSimilarity,
-  detectBestMoments,
-  generateClipCandidates,
   parseTranscriptInput,
 } from './engine/contentEngine';
+import { analyzeYouTubeContent } from './engine/youtubeHelper';
 import { recommendTemplates } from './engine/templates';
 import {
   clearAllLocalData,
@@ -35,32 +28,31 @@ import {
 } from './engine/storage';
 
 const INITIAL_STEPS = [
-  { id: 'analyze', label: 'Analisis video & audio', status: 'pending', note: '' },
+  { id: 'source', label: 'Baca metadata YouTube resmi', status: 'pending', note: '' },
+  { id: 'refs', label: 'Analisis video referensi gaya', status: 'pending', note: '' },
   { id: 'detect', label: 'Deteksi topik & kategori otomatis', status: 'pending', note: '' },
-  { id: 'moments', label: 'Identifikasi peran & momen terbaik', status: 'pending', note: '' },
-  { id: 'select', label: 'Kandidat klip & guard 60–180s', status: 'pending', note: '' },
-  { id: 'concept', label: 'Konsep, hook & skor 4 dimensi', status: 'pending', note: '' },
-  { id: 'narration', label: 'Penyusunan naskah narasi', status: 'pending', note: '' },
-  { id: 'subtitle', label: 'Pembuatan & sinkronisasi subtitle', status: 'pending', note: '' },
-  { id: 'template', label: 'Rekomendasi 2 gaya editing', status: 'pending', note: '' },
-  { id: 'timeline', label: 'Cek originalitas & timeline 9:16', status: 'pending', note: '' },
-  { id: 'ready', label: 'Siap preview & rendering MP4', status: 'pending', note: '' },
+  { id: 'transcript', label: 'Parsing transkrip / subtitle sah', status: 'pending', note: '' },
+  { id: 'moments', label: 'Pencarian kandidat momen terbaik', status: 'pending', note: '' },
+  { id: 'scoring', label: 'Penilaian 4 dimensi kandidat', status: 'pending', note: '' },
+  { id: 'concept', label: 'Penyusunan hook, judul & narasi', status: 'pending', note: '' },
+  { id: 'template', label: 'Rekomendasi Gaya A & B', status: 'pending', note: '' },
+  { id: 'originality', label: 'Audit originalitas & integritas', status: 'pending', note: '' },
+  { id: 'ready', label: 'Siap preview rencana & ekspor', status: 'pending', note: '' },
 ];
 
 const DEFAULT_REFRAME = {
-  mode: 'template', // template | cover | fit-blur
+  mode: 'template',
   manualActive: false,
   cropX: 0.5,
   cropY: 0.45,
   zoom: 1.0,
-  faceStatus: null,
 };
 
 const DEFAULT_SUBTITLE_SETTINGS = {
-  fontFamily: 'body', // body | display | mono
-  fontSize: 'md', // sm | md | lg
-  position: 'bottom', // bottom | center | top
-  style: 'box', // box | accent | outline
+  fontFamily: 'body',
+  fontSize: 'md',
+  position: 'bottom',
+  style: 'box',
   emphasizeKeywords: true,
 };
 
@@ -73,29 +65,24 @@ export default function App() {
   const [online, setOnline] = useState(navigator.onLine);
   const [installPrompt, setInstallPrompt] = useState(null);
 
-  // Source video state
-  const [sourceFile, setSourceFile] = useState(null);
-  const [sourceUrl, setSourceUrl] = useState(null);
-  const [sourceMeta, setSourceMeta] = useState(null);
-  const [sourceError, setSourceError] = useState(null);
-
-  // Pengaturan sederhana + konteks YouTube Link opsional
+  // Sumber video utama: HANYA URL YouTube resmi
+  const [ytContext, setYtContext] = useState(null);
   const [targetDuration, setTargetDuration] = useState(75);
   const [transcriptRaw, setTranscriptRaw] = useState('');
-  const [ytContext, setYtContext] = useState(null);
 
-  // Reference video slots (max 5)
+  // Video referensi gaya (maks 5 slot dari galeri HP — BUKAN video sumber!)
   const [references, setReferences] = useState([]);
   const [refBusy, setRefBusy] = useState(false);
+  const [refError, setRefError] = useState(null);
 
-  // Pipeline & analysis results
+  // Pipeline & hasil analisis
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [pipelineSteps, setPipelineSteps] = useState(INITIAL_STEPS);
   const [analysis, setAnalysis] = useState(null);
   const [selectedCandidateId, setSelectedCandidateId] = useState(null);
   const [originalityReport, setOriginalityReport] = useState(null);
 
-  // Editable auto-edit state
+  // Editable state rencana editing
   const [detectedTopic, setDetectedTopic] = useState('');
   const [detectedCategory, setDetectedCategory] = useState('Edukasi');
   const [segments, setSegments] = useState([]);
@@ -113,17 +100,11 @@ export default function App() {
   const [past, setPast] = useState([]);
   const [future, setFuture] = useState([]);
 
-  // Voiceover
-  const [voiceoverBlob, setVoiceoverBlob] = useState(null);
+  // Voiceover lokal opsional
   const [voiceoverUrl, setVoiceoverUrl] = useState(null);
-  const [sourceVolume, setSourceVolume] = useState(1.0);
-  const [voiceoverVolume, setVoiceoverVolume] = useState(1.0);
 
-  // Approval gate
+  // Persetujuan & penyimpanan lokal
   const [isApproved, setIsApproved] = useState(false);
-  const [copyrightConfirmed, setCopyrightConfirmed] = useState(false);
-
-  // Saved projects & test checklist
   const [savedProjects, setSavedProjects] = useState([]);
   const [testChecklist, setTestChecklist] = useState({});
 
@@ -174,7 +155,7 @@ export default function App() {
     probeDeviceCapabilities().then(setCapabilities);
     listReferenceProfiles().then(setReferences);
     listProjects().then(setSavedProjects);
-    getPref('poco_x6_checklist', {}).then((saved) => {
+    getPref('poco_x6_checklist_v5', {}).then((saved) => {
       if (saved && typeof saved === 'object') setTestChecklist(saved);
     });
 
@@ -197,71 +178,44 @@ export default function App() {
 
   useEffect(() => {
     return () => {
-      if (sourceUrl) URL.revokeObjectURL(sourceUrl);
       if (voiceoverUrl) URL.revokeObjectURL(voiceoverUrl);
     };
-  }, [sourceUrl, voiceoverUrl]);
+  }, [voiceoverUrl]);
 
   const handleInstallPwa = async () => {
     if (!installPrompt) return;
     installPrompt.prompt();
-    try {
-      await installPrompt.userChoice;
-    } finally {
-      setInstallPrompt(null);
-    }
+    try { await installPrompt.userChoice; } finally { setInstallPrompt(null); }
   };
 
-  const handleSelectSourceFile = async (file) => {
-    setSourceError(null);
-    try {
-      const meta = await readVideoMetadata(file);
-      if (sourceUrl) URL.revokeObjectURL(sourceUrl);
-      setSourceFile(file);
-      setSourceUrl(URL.createObjectURL(file));
-      setSourceMeta(meta);
-      setAnalysis(null);
-      setOriginalityReport(null);
-      setSelectedCandidateId(null);
-      setPipelineSteps(INITIAL_STEPS);
-      setPast([]);
-      setFuture([]);
-      setIsApproved(false);
-      setCopyrightConfirmed(false);
-    } catch (err) {
-      setSourceError(err.message || 'Video tidak dapat dibaca.');
-    }
-  };
-
-  const handleClearSource = () => {
-    if (sourceUrl) URL.revokeObjectURL(sourceUrl);
-    setSourceFile(null);
-    setSourceUrl(null);
-    setSourceMeta(null);
-    setSourceError(null);
-    setAnalysis(null);
-    setOriginalityReport(null);
-    setSelectedCandidateId(null);
-    setDetectedTopic('');
-    setDetectedCategory('Edukasi');
-    setSegments([]);
-    setSubtitleCues([]);
-    setPast([]);
-    setFuture([]);
-    setPipelineSteps(INITIAL_STEPS);
-    setIsApproved(false);
-    setCopyrightConfirmed(false);
+  const handleChangeYtContext = (nextOrFn) => {
+    setYtContext((prev) => {
+      const next = typeof nextOrFn === 'function' ? nextOrFn(prev) : nextOrFn;
+      if (!next || next.videoId !== prev?.videoId) {
+        setAnalysis(null);
+        setOriginalityReport(null);
+        setSelectedCandidateId(null);
+        setSegments([]);
+        setSubtitleCues([]);
+        setPast([]);
+        setFuture([]);
+        setIsApproved(false);
+        setPipelineSteps(INITIAL_STEPS);
+      }
+      return next;
+    });
   };
 
   const handleAddReference = async (file) => {
     if (references.length >= 5) return;
     setRefBusy(true);
+    setRefError(null);
     try {
       const profile = await analyzeReferenceVideo(file, references.length);
       await saveReferenceProfile(profile);
       setReferences((prev) => [...prev, profile].slice(0, 5));
     } catch (err) {
-      setSourceError(`Gagal menganalisis video referensi: ${err.message}`);
+      setRefError(`Gagal menganalisis video referensi: ${err.message}`);
     } finally {
       setRefBusy(false);
     }
@@ -274,18 +228,15 @@ export default function App() {
 
   const handleSetVoiceover = (blob) => {
     if (voiceoverUrl) URL.revokeObjectURL(voiceoverUrl);
-    setVoiceoverBlob(blob);
     setVoiceoverUrl(blob ? URL.createObjectURL(blob) : null);
   };
 
   const updateStep = (id, status, note = '') => {
-    setPipelineSteps((prev) =>
-      prev.map((s) => (s.id === id ? { ...s, status, note } : s))
-    );
+    setPipelineSteps((prev) => prev.map((s) => (s.id === id ? { ...s, status, note } : s)));
   };
 
   const handleRunAutoPipeline = async () => {
-    if (!sourceFile || !sourceMeta) return;
+    if (!ytContext?.videoId) return;
     setIsAnalyzing(true);
     setIsApproved(false);
     setPast([]);
@@ -294,124 +245,178 @@ export default function App() {
     setPipelineSteps(INITIAL_STEPS.map((s) => ({ ...s, status: 'pending', note: '' })));
 
     try {
-      updateStep('analyze', 'running', 'Memindai...');
-      const [audio, visual] = await Promise.all([
-        analyzeAudioTrack(sourceFile, sourceMeta.duration, () => {}),
-        analyzeVisualFrames(sourceFile, sourceMeta.duration, {
-          maxSamples: sourceMeta.duration > 180 ? 80 : 64,
-          onProgress: (p) => updateStep('analyze', 'running', `${Math.round(p * 100)}%`),
-        }),
-      ]);
-      updateStep('analyze', audio.available ? 'done' : 'warn', `${visual.frames.length} fr`);
+      // 1. Metadata YouTube resmi
+      updateStep('source', 'running', 'Membaca');
+      await delay(70);
+      updateStep('source', ytContext.title ? 'done' : 'warn', ytContext.videoId.slice(0, 6));
 
+      // 2. Profil video referensi gaya
+      updateStep('refs', 'running', 'Cek gaya');
+      await delay(70);
+      updateStep('refs', references.length > 0 ? 'done' : 'warn', `${references.length}/5 ref`);
+
+      // 3. Jalankan analisis YouTube sah (deteksi topik, kategori, momen, hook, subtitle)
       updateStep('detect', 'running', 'Mendeteksi');
+      const ytRes = analyzeYouTubeContent({
+        videoId: ytContext.videoId,
+        title: ytContext.title || '',
+        author: ytContext.author || '',
+        description: ytContext.description || '',
+        durationSec: ytContext.durationSec || 0,
+        startSec: ytContext.startSec || 0,
+        endSec: ytContext.endSec || targetDuration,
+        transcriptRaw,
+        targetDuration,
+      });
+      setDetectedTopic(ytRes.detected.topic);
+      setDetectedCategory(ytRes.detected.category);
+      await delay(70);
+      updateStep('detect', ytRes.detected.confidence === 'Rendah' ? 'warn' : 'done', ytRes.detected.confidence);
+
+      // 4. Transkrip sah
       const parsedTranscript = parseTranscriptInput(transcriptRaw);
-      const detected = autoDetectContentProfile({
-        fileName: sourceFile.name,
-        transcriptText: transcriptRaw,
-        parsedTranscript,
-        visual,
-        audio,
-        youtubeTitle: ytContext?.title || '',
-        youtubeDescription: ytContext?.description || '',
-        duration: sourceMeta.duration,
-      });
-      setDetectedTopic(detected.topic);
-      setDetectedCategory(detected.category);
+      updateStep(
+        'transcript',
+        parsedTranscript.mode === 'none' ? 'warn' : 'done',
+        parsedTranscript.mode === 'timed' ? `${parsedTranscript.cues.length} SRT` : parsedTranscript.mode === 'plain' ? 'Teks' : 'Kosong'
+      );
+
+      // 5–6. Bentuk kandidat klip + skor 4 dimensi
+      updateStep('moments', 'running', 'Mencari');
       await delay(80);
-      updateStep('detect', detected.confidence === 'Rendah' ? 'warn' : 'done', detected.confidence);
+      const rawSegs = ytRes.moments.length > 0
+        ? ytRes.moments.map((m, i) => ({
+            id: `seg-${i + 1}`,
+            index: i + 1,
+            start: m.start,
+            end: m.end,
+            duration: Math.max(1, m.duration || (m.end - m.start)),
+            score: m.score ?? 68,
+            role: m.label || `Kandidat #${i + 1}`,
+            reason: m.reason,
+            included: i === 0,
+          }))
+        : [
+            {
+              id: 'seg-1',
+              index: 1,
+              start: ytRes.startSec,
+              end: ytRes.endSec,
+              duration: Math.max(1, ytRes.selectedDur || targetDuration),
+              score: 65,
+              role: 'Rentang Terpilih',
+              reason: 'Berdasarkan timestamp pilihan pengguna.',
+              included: true,
+            },
+          ];
 
-      updateStep('moments', 'running', 'Skoring...');
-      await delay(90);
-      const moments = detectBestMoments({
-        visual,
-        audio,
-        duration: sourceMeta.duration,
-        targetDuration,
+      const clipCandidates = rawSegs.map((seg, i) => {
+        const m = ytRes.moments[i];
+        const baseScore = m?.score ?? (ytRes.hasTranscript ? 74 : 62);
+        const dur = seg.duration;
+        const hookScore = Math.max(40, Math.min(96, baseScore + (i === 0 ? 5 : 0)));
+        const contentScore = Math.max(40, Math.min(96, ytRes.hasTranscript ? baseScore + 2 : 58));
+        const contextScore = dur >= 60 && dur <= 180 ? 84 : 56;
+        const engagementScore = Math.max(40, Math.min(95, baseScore - 2 + (dur <= 95 ? 5 : 0)));
+        const total = Math.round(0.3 * hookScore + 0.3 * contentScore + 0.2 * contextScore + 0.2 * engagementScore);
+        return {
+          id: `cand-${i + 1}`,
+          title: m?.label ? `${ytRes.detected.topic} — ${m.label}` : (ytRes.titleSuggestions[i] || ytRes.detected.topic),
+          hook: ytRes.hooks[i % ytRes.hooks.length]?.text || ytRes.hooks[0].text,
+          summary: m?.excerpt || m?.reason || `Rentang ${seg.start}–${seg.end} dtk dari video YouTube.`,
+          reason: m?.reason || 'Estimasi dari struktur waktu & metadata tersedia.',
+          start: seg.start,
+          end: seg.end,
+          duration: seg.duration,
+          scores: { hook: hookScore, contentValue: contentScore, context: contextScore, engagement: engagementScore, total },
+          segmentIds: [seg.id],
+          category: ytRes.detected.category,
+        };
       });
-      const { annotatedSegments, candidates } = generateClipCandidates({
-        segments: moments.segments,
-        parsedTranscript,
-        detectedTopic: detected.topic,
-        detectedCategory: detected.category,
-        sourceDuration: sourceMeta.duration,
-        targetDuration,
-      });
-      updateStep('moments', 'done', `${annotatedSegments.length} seg`);
+      clipCandidates.sort((a, b) => b.scores.total - a.scores.total);
+      updateStep('moments', 'done', `${clipCandidates.length} kandidat`);
+      updateStep('scoring', 'done', `Top ${clipCandidates[0]?.scores.total || 0}`);
 
-      updateStep('select', 'running', 'Cek durasi');
-      await delay(80);
-      const guardWarn = moments.durationGuard.status === 'warning';
-      updateStep('select', guardWarn ? 'warn' : 'done', `${candidates.length} kandidat`);
-
+      // 7. Konsep, hook, narasi & subtitle
       updateStep('concept', 'running', 'Menyusun');
-      await delay(80);
-      const primaryCand = candidates[0] || null;
       const editorial = buildEditorialPackage({
-        topic: primaryCand?.title || detected.topic,
-        category: detected.category,
-        originalAngle: detected.originalAngle,
-        transcriptText: transcriptRaw,
+        topic: ytRes.detected.topic,
+        category: ytRes.detected.category,
+        originalAngle: ytRes.detected.originalAngle,
+        transcriptText: [ytContext.description, transcriptRaw].filter(Boolean).join('\n'),
         parsedTranscript,
-        segments: annotatedSegments,
-        selectedDuration: moments.selectedDuration,
-        visual,
-        audio,
+        segments: rawSegs,
+        selectedDuration: clipCandidates[0]?.duration || ytRes.selectedDur || targetDuration,
+        visual: null,
+        audio: null,
       });
-      updateStep('concept', 'done', primaryCand ? `Skor ${primaryCand.scores.total}` : `${editorial.hooks.length} hook`);
+      const outCues = buildOutputSubtitleCues({
+        parsedTranscript,
+        segments: rawSegs.filter((s) => s.included),
+        selectedDuration: clipCandidates[0]?.duration || ytRes.selectedDur || targetDuration,
+        hookText: editorial.hooks[0].text,
+        topic: ytRes.detected.topic,
+      });
+      await delay(70);
+      updateStep('concept', 'done', `${editorial.hooks.length} hook`);
 
-      updateStep('narration', 'running', '');
-      await delay(60);
-      updateStep('narration', 'done', 'Draft siap');
-
-      updateStep('subtitle', 'running', '');
-      await delay(60);
-      updateStep('subtitle', parsedTranscript.mode === 'none' ? 'warn' : 'done', `${editorial.subtitleCues.length} cue`);
-
+      // 8. Rekomendasi Gaya A (mendekati referensi) & Gaya B (alternatif kreatif)
       updateStep('template', 'running', 'Mencocokkan');
-      await delay(80);
       const templateRecs = recommendTemplates({
-        visual,
-        audio,
-        category: detected.category,
+        visual: null,
+        audio: null,
+        category: ytRes.detected.category,
         references,
       });
-      updateStep('template', 'done', '2 gaya');
+      await delay(70);
+      updateStep('template', 'done', 'Gaya A & B');
 
-      updateStep('timeline', 'running', 'Originalitas');
+      // 9. Audit originalitas & integritas
+      updateStep('originality', 'running', 'Memeriksa');
       const originality = checkOriginalityAndSimilarity({
-        topic: detected.topic,
+        topic: ytRes.detected.topic,
         hook: editorial.hooks[0].text,
-        candidates,
+        candidates: clipCandidates,
         savedProjects,
-        subtitleCount: editorial.subtitleCues.length,
-        hasVoiceover: Boolean(voiceoverBlob),
+        subtitleCount: outCues.length,
+        hasVoiceover: Boolean(voiceoverUrl),
       });
       setOriginalityReport(originality);
+      updateStep('originality', originality.warnings.length > 0 ? 'warn' : 'done', `Skor ${originality.score}`);
 
-      setSegments(annotatedSegments);
-      setSubtitleCues(editorial.subtitleCues);
+      // 10. Siap preview rencana
+      const primaryCand = clipCandidates[0] || null;
+      const activeDur = primaryCand?.duration || ytRes.selectedDur || 0;
+      const durationGuard =
+        activeDur > 0 && (activeDur < 60 || activeDur > 180)
+          ? {
+              status: 'warning',
+              message:
+                activeDur < 60
+                  ? `Durasi kandidat (${Math.round(activeDur)} dtk) kurang dari minimum 60 detik. Atur rentang timestamp manual jika diperlukan.`
+                  : `Durasi kandidat (${Math.round(activeDur)} dtk) melebihi batas 180 detik.`,
+            }
+          : { status: 'ok', message: null };
+
+      setSegments(rawSegs);
+      setSubtitleCues(outCues);
       setSelectedCandidateId(primaryCand?.id || null);
       setSelectedTemplateId(templateRecs.primary.template.id);
       setSelectedHookId(editorial.selectedHookId);
       setHookText(editorial.hooks[0].text);
       setNarrationScript(editorial.narrationScript);
       setReframeSettings(DEFAULT_REFRAME);
-      await delay(70);
-      updateStep('timeline', originality.warnings.length > 0 ? 'warn' : 'done', `Orig ${originality.score}`);
-
       updateStep('ready', 'done', 'Tinjau');
 
       const resultPkg = {
-        id: `proj-${Date.now()}`,
-        meta: sourceMeta,
-        audio,
-        visual,
-        detected,
-        segments: annotatedSegments,
-        clipCandidates: candidates,
-        selectedDuration: moments.selectedDuration,
-        durationGuard: moments.durationGuard,
+        id: `yt-${Date.now()}`,
+        sourceType: 'youtube-embed',
+        detected: ytRes.detected,
+        momentSource: ytRes.momentSource,
+        segments: rawSegs,
+        clipCandidates,
+        selectedDuration: activeDur,
+        durationGuard,
         editorial,
         templateRecs,
         parsedTranscript,
@@ -421,16 +426,13 @@ export default function App() {
 
       const saved = await saveProjectRecord({
         id: resultPkg.id,
-        title: detected.topic || sourceFile.name,
-        category: detected.category,
-        duration: Math.round(moments.selectedDuration),
+        title: ytRes.detected.topic,
+        category: ytRes.detected.category,
+        duration: Math.round(activeDur),
         templateId: templateRecs.primary.template.id,
-        resolution: 'draf',
+        resolution: 'rencana-yt',
       });
       setSavedProjects((prev) => [saved, ...prev.filter((p) => p.id !== saved.id)]);
-    } catch (err) {
-      updateStep('analyze', 'warn', 'Gagal');
-      setSourceError(`Analisis gagal: ${err.message}`);
     } finally {
       setIsAnalyzing(false);
     }
@@ -470,32 +472,6 @@ export default function App() {
   const handleUpdateSegments = (nextSegments) => {
     pushHistory();
     setSegments(nextSegments);
-    if (analysis) {
-      const nextDur = nextSegments.filter((s) => s.included).reduce((a, s) => a + s.duration, 0);
-      if (analysis.parsedTranscript?.mode === 'timed') {
-        const remapped = buildOutputSubtitleCues({
-          parsedTranscript: analysis.parsedTranscript,
-          segments: nextSegments,
-          selectedDuration: nextDur,
-          hookText,
-          topic: detectedTopic,
-        });
-        setSubtitleCues(remapped);
-      }
-    }
-  };
-
-  const handleExportComplete = async (result) => {
-    if (!analysis) return;
-    const saved = await saveProjectRecord({
-      id: analysis.id,
-      title: detectedTopic || sourceFile?.name || 'Short',
-      category: detectedCategory,
-      duration: Math.round(result.duration),
-      templateId: selectedTemplateId,
-      resolution: `${result.width}x${result.height} ${result.container}`,
-    });
-    setSavedProjects((prev) => [saved, ...prev.filter((p) => p.id !== saved.id)]);
   };
 
   const handleDeleteProject = async (id) => {
@@ -513,7 +489,7 @@ export default function App() {
   const handleToggleTestCheck = async (id) => {
     const next = { ...testChecklist, [id]: !testChecklist[id] };
     setTestChecklist(next);
-    await savePref('poco_x6_checklist', next);
+    await savePref('poco_x6_checklist_v5', next);
   };
 
   return (
@@ -528,25 +504,19 @@ export default function App() {
       <main className="main-content">
         {activeTab === 'studio' && (
           <StudioView
-            sourceFile={sourceFile}
-            sourceUrl={sourceUrl}
-            sourceMeta={sourceMeta}
-            sourceError={sourceError}
-            onSelectSourceFile={handleSelectSourceFile}
-            onClearSource={handleClearSource}
+            ytContext={ytContext}
+            onChangeYtContext={handleChangeYtContext}
             targetDuration={targetDuration}
             onChangeTargetDuration={setTargetDuration}
             transcriptRaw={transcriptRaw}
             onChangeTranscript={setTranscriptRaw}
-            ytContext={ytContext}
-            onChangeYtContext={setYtContext}
             references={references}
+            refError={refError}
             onAddReference={handleAddReference}
             onRemoveReference={handleRemoveReference}
             refBusy={refBusy}
             isAnalyzing={isAnalyzing}
             onRunAutoPipeline={handleRunAutoPipeline}
-            capabilities={capabilities}
           />
         )}
 
@@ -568,8 +538,7 @@ export default function App() {
 
         {activeTab === 'preview' && (
           <PreviewView
-            sourceUrl={sourceUrl}
-            sourceMeta={sourceMeta}
+            ytContext={ytContext}
             analysis={analysis}
             segments={segments}
             onUpdateSegments={handleUpdateSegments}
@@ -583,13 +552,8 @@ export default function App() {
             category={detectedCategory}
             narrationScript={narrationScript}
             onChangeNarration={setNarrationScript}
-            voiceoverBlob={voiceoverBlob}
             voiceoverUrl={voiceoverUrl}
             onSetVoiceover={handleSetVoiceover}
-            sourceVolume={sourceVolume}
-            onChangeSourceVolume={setSourceVolume}
-            voiceoverVolume={voiceoverVolume}
-            onChangeVoiceoverVolume={setVoiceoverVolume}
             reframeSettings={reframeSettings}
             onChangeReframe={(next) => { pushHistory(); setReframeSettings(next); }}
             subtitleSettings={subtitleSettings}
@@ -604,8 +568,6 @@ export default function App() {
             onRedo={handleRedo}
             isApproved={isApproved}
             onToggleApprove={setIsApproved}
-            copyrightConfirmed={copyrightConfirmed}
-            onToggleCopyright={setCopyrightConfirmed}
             onGoExport={() => setActiveTab('export')}
             onGoStudio={() => setActiveTab('studio')}
           />
@@ -613,8 +575,7 @@ export default function App() {
 
         {activeTab === 'export' && (
           <ExportView
-            capabilities={capabilities}
-            sourceFile={sourceFile}
+            ytContext={ytContext}
             analysis={analysis}
             segments={segments}
             subtitleCues={subtitleCues}
@@ -622,21 +583,17 @@ export default function App() {
             hookText={hookText}
             title={detectedTopic}
             category={detectedCategory}
-            voiceoverBlob={voiceoverBlob}
-            sourceVolume={sourceVolume}
-            voiceoverVolume={voiceoverVolume}
+            narrationScript={narrationScript}
             reframeSettings={reframeSettings}
             subtitleSettings={subtitleSettings}
             transition={transition}
-            isApproved={isApproved}
-            copyrightConfirmed={copyrightConfirmed}
+            originalityReport={originalityReport}
             savedProjects={savedProjects}
             onDeleteProject={handleDeleteProject}
             onClearAllData={handleClearAll}
             testChecklist={testChecklist}
             onToggleTestCheck={handleToggleTestCheck}
-            onExportComplete={handleExportComplete}
-            onGoPreview={() => setActiveTab('preview')}
+            onGoStudio={() => setActiveTab('studio')}
           />
         )}
       </main>
@@ -646,7 +603,7 @@ export default function App() {
         onChange={setActiveTab}
         hasAnalysis={Boolean(analysis)}
         hasWarning={analysis?.durationGuard?.status === 'warning'}
-        isApproved={isApproved && copyrightConfirmed}
+        isApproved={isApproved}
       />
     </div>
   );

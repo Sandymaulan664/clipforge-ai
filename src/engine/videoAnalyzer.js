@@ -422,12 +422,32 @@ export async function analyzeVisualFrames(file, duration, { maxSamples = 90, onP
   }
 }
 
-/**
- * Analisis video referensi (slot maks 5) — hemat memori, 24 sampel saja.
- */
 export async function analyzeReferenceVideo(file, slotIndex) {
   const meta = await readVideoMetadata(file);
   const visual = await analyzeVisualFrames(file, meta.duration, { maxSamples: 24 });
+  const cpm = visual.cutsPerMinute;
+  const paceLabel = cpm >= 18 ? 'Cepat' : cpm >= 7 ? 'Sedang' : 'Tenang';
+  const colorMood = visual.avgWarmth > 0.04 ? 'Hangat' : visual.avgWarmth < -0.025 ? 'Sejuk' : 'Netral';
+  const ratio = meta.height > 0 ? meta.width / meta.height : 1;
+  const aspectLabel = ratio < 0.72 ? '9:16 Vertikal' : ratio > 1.3 ? '16:9 Horizontal' : '1:1 / Kotak';
+  const meanFocusX = visual.frames.length > 0
+    ? visual.frames.reduce((a, f) => a + (f.focusX ?? 0.5), 0) / visual.frames.length
+    : 0.5;
+  const focusZone = meanFocusX < 0.42 ? 'Kiri' : meanFocusX > 0.58 ? 'Kanan' : 'Tengah';
+  const transitionHint = cpm >= 15 ? 'Cut cepat / jump-cut' : visual.avgMotion >= 0.045 ? 'Transisi aktif / whip ringan' : 'Fade halus / alur tenang';
+  const subtitleStyleHint =
+    visual.avgContrast >= 0.52
+      ? 'Outline tegas atau aksen kontras'
+      : visual.avgBrightness < 0.42
+        ? 'Teks terang di kotak gelap halus'
+        : 'Kotak semi-transparan bersih';
+  const effectHint =
+    cpm >= 15 && visual.avgSaturation >= 0.32
+      ? 'Zoom dinamis & aksen kinetik'
+      : colorMood === 'Hangat'
+        ? 'Nuansa hangat editorial + zoom halus'
+        : 'Bersih, minimal & fokus ke informasi';
+
   return {
     id: `ref-${Date.now()}-${slotIndex}`,
     slotIndex,
@@ -435,20 +455,21 @@ export async function analyzeReferenceVideo(file, slotIndex) {
     duration: meta.duration,
     width: meta.width,
     height: meta.height,
+    aspectLabel,
+    focusZone,
     thumbnailDataUrl: visual.thumbnailDataUrl,
     dominantColor: visual.dominantColor,
+    colorMood,
     avgBrightness: visual.avgBrightness,
     avgContrast: visual.avgContrast,
     avgSaturation: visual.avgSaturation,
     avgWarmth: visual.avgWarmth,
     avgMotion: visual.avgMotion,
-    cutsPerMinute: visual.cutsPerMinute,
-    paceLabel:
-      visual.cutsPerMinute >= 18
-        ? 'Cepat'
-        : visual.cutsPerMinute >= 7
-          ? 'Sedang'
-          : 'Tenang',
+    cutsPerMinute: cpm,
+    paceLabel,
+    transitionHint,
+    subtitleStyleHint,
+    effectHint,
     addedAt: Date.now(),
   };
 }

@@ -1,59 +1,38 @@
 import { useRef, useState } from 'react';
 import {
   Upload,
-  Video,
   Plus,
   X,
   Play,
   Mic,
   MicOff,
   FileText,
-  FlaskConical,
   AlertTriangle,
   Loader2,
-  Trash2,
+  Palette,
 } from 'lucide-react';
-import { formatBytes, formatTime } from '../engine/deviceCheck';
-import { generateSyntheticSampleVideo } from '../engine/sampleGenerator';
 import YouTubePanel from './YouTubePanel';
 
 export default function StudioView({
-  sourceFile,
-  sourceUrl,
-  sourceMeta,
-  sourceError,
-  onSelectSourceFile,
-  onClearSource,
+  ytContext,
+  onChangeYtContext,
   targetDuration,
   onChangeTargetDuration,
   transcriptRaw,
   onChangeTranscript,
-  ytContext,
-  onChangeYtContext,
   references,
+  refError,
   onAddReference,
   onRemoveReference,
   refBusy,
   isAnalyzing,
   onRunAutoPipeline,
-  capabilities,
 }) {
-  const fileInputRef = useRef(null);
   const refInputRef = useRef(null);
   const transcriptFileRef = useRef(null);
-  const [dragging, setDragging] = useState(false);
   const [dictating, setDictating] = useState(false);
   const [dictateError, setDictateError] = useState(null);
   const recognitionRef = useRef(null);
-  const [generatingSample, setGeneratingSample] = useState(false);
-  const [sampleProgress, setSampleProgress] = useState({ pct: 0, text: '' });
-
-  const handleDrop = (e) => {
-    e.preventDefault();
-    setDragging(false);
-    const f = e.dataTransfer?.files?.[0];
-    if (f) onSelectSourceFile(f);
-  };
 
   const handleTranscriptFile = async (e) => {
     const f = e.target.files?.[0];
@@ -105,169 +84,21 @@ export default function StudioView({
     }
   };
 
-  const handleCreateSample = async (dur) => {
-    setGeneratingSample(true);
-    setSampleProgress({ pct: 0, text: `Menyiapkan video uji ${dur} dtk...` });
-    try {
-      const res = await generateSyntheticSampleVideo({
-        durationSec: dur,
-        onProgress: (p, text) => setSampleProgress({ pct: Math.round(p * 100), text }),
-      });
-      await onSelectSourceFile(res.file);
-      onChangeTranscript(res.transcript);
-    } catch (err) {
-      setDictateError(`Gagal membuat video uji: ${err.message}`);
-    } finally {
-      setGeneratingSample(false);
-    }
-  };
-
   return (
     <>
       <div className="view-header">
-        <h1>Mode Otomatis</h1>
-        <p>Masukkan video lokal atau tinjau tautan YouTube. Topik, kategori, momen terbaik, hook, subtitle, timeline, hingga MP4 diproses otomatis di HP.</p>
+        <h1>Studio Analisis</h1>
+        <p>Sumber utama menggunakan tautan YouTube resmi. Video referensi dari galeri HP hanya dipakai untuk menganalisis gaya editing.</p>
       </div>
 
-      {/* Tahap 1: Import Video Sumber Lokal */}
-      <section className="panel" aria-labelledby="panel-import-title">
-        <div className="panel-header">
-          <h2 id="panel-import-title" className="panel-title">
-            <Video size={16} /> Video Sumber
-          </h2>
-          {sourceFile && (
-            <button id="btn-clear-source" className="btn btn-ghost btn-sm" onClick={onClearSource}>
-              <Trash2 size={14} /> Ganti
-            </button>
-          )}
-        </div>
-
-        <input
-          ref={fileInputRef}
-          id="input-source-video"
-          type="file"
-          accept="video/*"
-          hidden
-          onChange={(e) => {
-            const f = e.target.files?.[0];
-            if (f) onSelectSourceFile(f);
-            e.target.value = '';
-          }}
-        />
-
-        {!sourceFile ? (
-          <>
-            <div
-              id="dropzone-video"
-              className={`dropzone ${dragging ? 'dragging' : ''}`}
-              role="button"
-              tabIndex={0}
-              onClick={() => fileInputRef.current?.click()}
-              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') fileInputRef.current?.click(); }}
-              onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
-              onDragLeave={() => setDragging(false)}
-              onDrop={handleDrop}
-            >
-              <div className="dropzone-icon">
-                <Upload size={22} />
-              </div>
-              <div className="dropzone-title">Pilih Video dari Galeri HP</div>
-              <div className="dropzone-hint">MP4, WebM, MOV · Target durasi 60–180 detik (9:16)</div>
-            </div>
-
-            {generatingSample ? (
-              <div className="notice">
-                <Loader2 size={16} className="spin" />
-                <div style={{ flex: 1 }}>
-                  <div style={{ marginBottom: 6, color: 'var(--text-primary)' }}>{sampleProgress.text}</div>
-                  <div className="progress-track">
-                    <div className="progress-fill" style={{ width: `${sampleProgress.pct}%` }} />
-                  </div>
-                </div>
-              </div>
-            ) : (
-              <div className="btn-row">
-                <button
-                  id="btn-sample-65s"
-                  className="btn btn-sm"
-                  style={{ whiteSpace: 'nowrap' }}
-                  onClick={() => handleCreateSample(65)}
-                  title="Buat video uji sintetis 65 detik langsung di browser"
-                >
-                  <FlaskConical size={14} /> Uji 65 dtk
-                </button>
-                <button
-                  id="btn-sample-20s"
-                  className="btn btn-sm"
-                  style={{ whiteSpace: 'nowrap' }}
-                  onClick={() => handleCreateSample(20)}
-                  title="Uji peringatan guard durasi minimum < 60 detik"
-                >
-                  <AlertTriangle size={14} /> Guard &lt; 60 dtk
-                </button>
-              </div>
-            )}
-          </>
-        ) : (
-          <div className="source-preview-wrap">
-            {sourceUrl && (
-              <video
-                id="source-video-preview"
-                className="source-video"
-                src={sourceUrl}
-                controls
-                playsInline
-                preload="metadata"
-              />
-            )}
-            <div className="meta-strip">
-              <div className="meta-cell">
-                <span className="meta-label">Durasi</span>
-                <span className="meta-val" style={{ color: sourceMeta?.duration < 60 ? 'var(--warn)' : 'var(--ok)' }}>
-                  {sourceMeta ? formatTime(sourceMeta.duration) : '--:--'}
-                </span>
-              </div>
-              <div className="meta-cell">
-                <span className="meta-label">Resolusi</span>
-                <span className="meta-val">
-                  {sourceMeta ? `${sourceMeta.width}×${sourceMeta.height}` : '--'}
-                </span>
-              </div>
-              <div className="meta-cell">
-                <span className="meta-label">Ukuran</span>
-                <span className="meta-val">{formatBytes(sourceFile.size)}</span>
-              </div>
-            </div>
-            <div className="xs mono muted" style={{ wordBreak: 'break-all' }}>{sourceFile.name}</div>
-            {sourceMeta && sourceMeta.duration < 60 && (
-              <div className="notice warn">
-                <AlertTriangle size={16} />
-                <div>
-                  Video berdurasi <strong>{sourceMeta.duration.toFixed(1)} detik</strong> (kurang dari 60 dtk). Anda tetap dapat menganalisis, tetapi sistem akan menampilkan peringatan & rekomendasi tanpa mengulang adegan.
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {sourceError && (
-          <div className="notice err">
-            <AlertTriangle size={16} />
-            <div>{sourceError}</div>
-          </div>
-        )}
-      </section>
-
-      {/* Panel Baru: YouTube Link (resmi, tanpa pengunduhan) */}
+      {/* 1. Sumber Video Utama: HANYA URL YouTube (resmi, tanpa pengunduhan) */}
       <YouTubePanel
-        transcriptRaw={transcriptRaw}
         targetDuration={targetDuration}
         ytContext={ytContext}
         onChangeYtContext={onChangeYtContext}
-        onRequestLocalFile={() => fileInputRef.current?.click()}
       />
 
-      {/* Transkrip / Subtitle Sumber (dipertahankan!) */}
+      {/* 2. Transkrip / Subtitle (Sah & Opsional) */}
       <section className="panel" aria-labelledby="panel-transcript-title">
         <div className="panel-header">
           <h2 id="panel-transcript-title" className="panel-title">
@@ -276,7 +107,7 @@ export default function StudioView({
           <span className="panel-kicker">Opsional</span>
         </div>
         <p className="xs sec">
-          Agar akurat tanpa API berbayar, Anda dapat mengimpor file <strong>.SRT/.VTT</strong>, menempel teks, atau mendikte lewat mikrofon browser. Dipakai untuk deteksi topik otomatis & analisis YouTube.
+          Impor file <strong>.SRT/.VTT</strong>, tempel transkrip resmi video YouTube, atau dikte lokal lewat mikrofon. Jika dikosongkan, sistem tidak akan mengarang isi transkrip.
         </p>
 
         <input
@@ -323,14 +154,16 @@ export default function StudioView({
         />
       </section>
 
-      {/* Slot Video Referensi (Maksimal 5 Slot) */}
+      {/* 3. Video Referensi Template (Maks 5 Slot — HANYA ANALISIS GAYA!) */}
       <section className="panel" aria-labelledby="panel-ref-title">
         <div className="panel-header">
-          <h2 id="panel-ref-title" className="panel-title">Video Referensi Gaya</h2>
+          <h2 id="panel-ref-title" className="panel-title">
+            <Palette size={16} /> Video Referensi Template
+          </h2>
           <span className="panel-kicker">{references.length}/5 Slot</span>
         </div>
         <p className="xs sec">
-          Unggah hingga 5 video contoh untuk dianalisis warna, kontras, & ritme potongannya. Hanya profil metrik + thumbnail yang disimpan agar hemat penyimpanan HP.
+          Unggah hingga <strong>5 video referensi dari galeri HP</strong> khusus untuk menganalisis ritme potongan, subtitle, transisi, warna, framing, efek visual, dan animasi. <strong>Tidak digunakan sebagai video sumber untuk dipotong.</strong>
         </p>
 
         <input
@@ -351,7 +184,11 @@ export default function StudioView({
             const item = references[slotIdx];
             if (item) {
               return (
-                <div key={item.id} className="ref-slot filled" title={`${item.name} · ${item.paceLabel} (${item.cutsPerMinute.toFixed(1)} potong/mnt)`}>
+                <div
+                  key={item.id}
+                  className="ref-slot filled"
+                  title={`${item.name} · ${item.paceLabel} (${item.cutsPerMinute.toFixed(1)} potong/mnt) · ${item.colorMood || ''}`}
+                >
                   {item.thumbnailDataUrl && <img src={item.thumbnailDataUrl} alt={item.name} />}
                   <button
                     type="button"
@@ -384,9 +221,39 @@ export default function StudioView({
             );
           })}
         </div>
+
+        {refError && (
+          <div className="notice err">
+            <AlertTriangle size={15} />
+            <div>{refError}</div>
+          </div>
+        )}
+
+        {references.length > 0 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {references.map((r, i) => (
+              <div key={r.id} className="segment-row" style={{ gap: 3, padding: '8px 10px' }}>
+                <div className="row-between">
+                  <span className="xs" style={{ fontWeight: 600, color: 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    Ref {i + 1}: {r.name}
+                  </span>
+                  <span className="mono xs" style={{ color: 'var(--accent)', flexShrink: 0 }}>
+                    {r.cutsPerMinute.toFixed(1)} cut/mnt
+                  </span>
+                </div>
+                <div className="xs muted">
+                  Warna: <strong>{r.colorMood || '-'}</strong> · Framing: <strong>{r.aspectLabel || '-'}</strong> (fokus {r.focusZone || 'Tengah'})
+                </div>
+                <div className="xs muted">
+                  Transisi: {r.transitionHint || '-'} · Subtitle: {r.subtitleStyleHint || '-'} · Efek: {r.effectHint || '-'}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </section>
 
-      {/* Pengaturan Durasi Sederhana (60–180 dtk) */}
+      {/* 4. Target Durasi Sederhana (60–180 dtk) */}
       <div className="panel" style={{ padding: '12px 14px', gap: 8 }}>
         <div className="field-label">
           <label htmlFor="input-target-duration">Target Durasi Shorts (9:16)</label>
@@ -411,22 +278,13 @@ export default function StudioView({
       <button
         id="btn-run-auto"
         className="btn btn-primary btn-full"
-        disabled={!sourceFile || isAnalyzing}
+        disabled={!ytContext?.videoId || isAnalyzing}
         onClick={onRunAutoPipeline}
         style={{ padding: '14px 18px', fontSize: 15 }}
       >
         {isAnalyzing ? <Loader2 size={18} className="spin" /> : <Play size={18} fill="currentColor" />}
-        {isAnalyzing ? 'Menganalisis Video...' : 'Jalankan Mode Otomatis (10 Tahap)'}
+        {isAnalyzing ? 'Menganalisis Video & Referensi...' : 'Jalankan Analisis Otomatis (10 Tahap)'}
       </button>
-
-      {capabilities && !capabilities.canExportMp4WebCodecs && (
-        <div className="notice warn">
-          <AlertTriangle size={16} />
-          <div>
-            Browser ini tidak mendukung WebCodecs H.264. Ekspor akan menggunakan <strong>MediaRecorder</strong> fallback. Di Chrome Android 16 (POCO X6), WebCodecs MP4 tersedia penuh.
-          </div>
-        </div>
-      )}
     </>
   );
 }

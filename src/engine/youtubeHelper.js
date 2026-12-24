@@ -353,3 +353,73 @@ export function analyzeYouTubeContent({
           : null,
   };
 }
+
+function toSrtTimestamp(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const ss = Math.floor(s % 60);
+  const ms = Math.round((s - Math.floor(s)) * 1000);
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(ss).padStart(2, '0')},${String(ms % 1000).padStart(3, '0')}`;
+}
+
+export function buildSrtFromCues(cues = []) {
+  return cues
+    .map((c, idx) => `${idx + 1}\n${toSrtTimestamp(c.start)} --> ${toSrtTimestamp(c.end)}\n${c.text || ''}`)
+    .join('\n\n');
+}
+
+export function buildProductionBriefText({
+  ytContext,
+  title,
+  category,
+  segments,
+  hookText,
+  narrationScript,
+  templateRecs,
+  selectedTemplateId,
+  originalityReport,
+  subtitleCues,
+}) {
+  const active = (segments || []).filter((s) => s.included);
+  const totalDur = active.reduce((a, s) => a + s.duration, 0);
+  const tplA = templateRecs?.primary;
+  const tplB = templateRecs?.alternative;
+
+  return [
+    'CLIPFORGE AI — RENCANA PRODUKSI SHORTS (9:16)',
+    '================================================',
+    `Sumber YouTube : ${ytContext?.rawUrl || `https://www.youtube.com/watch?v=${ytContext?.videoId || ''}`}`,
+    `Judul Sumber   : ${ytContext?.title || '-'}`,
+    `Channel        : ${ytContext?.author || '-'}`,
+    `Kategori       : ${category}`,
+    `Topik          : ${title}`,
+    `Durasi Target  : ${Math.round(totalDur)} detik`,
+    '',
+    'HOOK PEMBUKA:',
+    hookText || '-',
+    '',
+    'TIMESTAMP SEGMEN TERPILIH:',
+    ...active.map((s, i) => `  ${i + 1}. ${s.start.toFixed(1)}s - ${s.end.toFixed(1)}s (${s.duration.toFixed(1)}s) | ${s.role || s.label}`),
+    '',
+    'REKOMENDASI GAYA EDITING:',
+    `  - ${tplA?.label || 'Gaya A'}: ${tplA?.template?.name || '-'} (${tplA?.reason || '-'})`,
+    `  - ${tplB?.label || 'Gaya B'}: ${tplB?.template?.name || '-'} (${tplB?.reason || '-'})`,
+    `  - Gaya Aktif Dipilih: ${selectedTemplateId}`,
+    '',
+    'NASKAH NARASI:',
+    narrationScript || '-',
+    '',
+    `SUBTITLE (${subtitleCues.length} baris):`,
+    ...subtitleCues.map((c) => `  [${c.start.toFixed(1)}s -> ${c.end.toFixed(1)}s] ${c.text}`),
+    '',
+    'CATATAN ORIGINALITAS:',
+    `  Skor Internal: ${originalityReport?.score ?? '-'}/100`,
+    `  ${originalityReport?.disclaimer || ''}`,
+    '',
+    'CATATAN PENTING:',
+    'YouTube Embedded Player tidak menyediakan file video untuk rendering MP4.',
+    'Gunakan rencana edit, timestamp, dan file .SRT ini pada video sumber yang sah di editor pilihan Anda.',
+  ].join('\n');
+}
+

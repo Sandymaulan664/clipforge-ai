@@ -129,24 +129,45 @@ export function getTemplateById(id) {
 function avgRefProfile(references) {
   if (!references || references.length === 0) return null;
   const n = references.length;
+  const cpm = references.reduce((a, r) => a + (r.cutsPerMinute || 6), 0) / n;
+  const warmth = references.reduce((a, r) => a + (r.avgWarmth || 0), 0) / n;
+  const sat = references.reduce((a, r) => a + (r.avgSaturation || 0.3), 0) / n;
+  const contrast = references.reduce((a, r) => a + (r.avgContrast || 0.4), 0) / n;
+  const brightness = references.reduce((a, r) => a + (r.avgBrightness || 0.5), 0) / n;
   return {
     count: n,
-    avgBrightness: references.reduce((a, r) => a + (r.avgBrightness || 0.5), 0) / n,
-    avgContrast: references.reduce((a, r) => a + (r.avgContrast || 0.4), 0) / n,
-    avgSaturation: references.reduce((a, r) => a + (r.avgSaturation || 0.3), 0) / n,
-    avgWarmth: references.reduce((a, r) => a + (r.avgWarmth || 0), 0) / n,
-    cutsPerMinute: references.reduce((a, r) => a + (r.cutsPerMinute || 6), 0) / n,
+    avgBrightness: brightness,
+    avgContrast: contrast,
+    avgSaturation: sat,
+    avgWarmth: warmth,
+    cutsPerMinute: cpm,
+    paceLabel: cpm >= 18 ? 'Cepat' : cpm >= 7 ? 'Sedang' : 'Tenang',
+    colorMood: warmth > 0.04 ? 'Hangat' : warmth < -0.025 ? 'Sejuk' : 'Netral',
+    dominantColor: references[0]?.dominantColor || '#E85D3F',
+    framingHint: references[0]?.aspectLabel ? `${references[0].aspectLabel} · fokus ${references[0].focusZone || 'Tengah'}` : 'Adaptif 9:16',
+    transitionHint: references[0]?.transitionHint || (cpm >= 15 ? 'Cut cepat' : 'Fade halus'),
+    subtitleStyleHint: references[0]?.subtitleStyleHint || 'Kotak gelap bersih',
+    effectHint: references[0]?.effectHint || 'Minimal & rapi',
   };
 }
 
 /**
- * Menghasilkan tepat 2 rekomendasi template yang berbeda identitas visual.
+ * Menghasilkan tepat 2 rekomendasi gaya editing berbeda identitas visual:
+ * - A: Mendekati Referensi (atau paling sesuai kategori bila belum ada referensi)
+ * - B: Alternatif Kreatif (keluarga visual berbeda)
  */
-export function recommendTemplates({ visual, audio, category, references = [] }) {
+export function recommendTemplates({ visual = null, audio = null, category = 'Edukasi', references = [] }) {
   const refAvg = avgRefProfile(references);
-  const cpm = refAvg ? (visual.cutsPerMinute * 0.5 + refAvg.cutsPerMinute * 0.5) : visual.cutsPerMinute;
-  const warmth = refAvg ? (visual.avgWarmth * 0.55 + refAvg.avgWarmth * 0.45) : visual.avgWarmth;
-  const sat = refAvg ? (visual.avgSaturation * 0.55 + refAvg.avgSaturation * 0.45) : visual.avgSaturation;
+  const hasVisual = Boolean(visual && typeof visual.cutsPerMinute === 'number');
+  const cpm = refAvg
+    ? (hasVisual ? visual.cutsPerMinute * 0.4 + refAvg.cutsPerMinute * 0.6 : refAvg.cutsPerMinute)
+    : (hasVisual ? visual.cutsPerMinute : 8);
+  const warmth = refAvg
+    ? (hasVisual ? visual.avgWarmth * 0.4 + refAvg.avgWarmth * 0.6 : refAvg.avgWarmth)
+    : (hasVisual ? visual.avgWarmth : 0);
+  const sat = refAvg
+    ? (hasVisual ? visual.avgSaturation * 0.4 + refAvg.avgSaturation * 0.6 : refAvg.avgSaturation)
+    : (hasVisual ? visual.avgSaturation : 0.28);
   const cadence = audio?.cadenceScore ?? 0.4;
 
   const scored = EDITING_TEMPLATES.map((tpl) => {
@@ -154,40 +175,41 @@ export function recommendTemplates({ visual, audio, category, references = [] })
     const reasons = [];
 
     if (tpl.bestFor.includes(category)) {
-      score += 24;
+      score += 22;
       reasons.push(`Selaras dengan kategori "${category}"`);
     }
 
-    if (cpm >= 15 && tpl.targetPace === 'Cepat') {
-      score += 14;
-      reasons.push(`Ritme potongan tinggi (${cpm.toFixed(1)} potong/mnt)`);
-    } else if (cpm >= 6 && cpm < 15 && tpl.targetPace === 'Sedang') {
-      score += 12;
-      reasons.push(`Tempo sedang (${cpm.toFixed(1)} potong/mnt) cocok untuk alur seimbang`);
-    } else if (cpm < 6 && tpl.targetPace === 'Tenang') {
-      score += 14;
-      reasons.push(`Video bertempo tenang (${cpm.toFixed(1)} potong/mnt)`);
-    }
+    if (refAvg || hasVisual) {
+      if (cpm >= 15 && tpl.targetPace === 'Cepat') {
+        score += 18;
+        reasons.push(`Ritme cepat (${cpm.toFixed(1)} potong/mnt)`);
+      } else if (cpm >= 6 && cpm < 15 && tpl.targetPace === 'Sedang') {
+        score += 16;
+        reasons.push(`Tempo sedang (${cpm.toFixed(1)} potong/mnt)`);
+      } else if (cpm < 6 && tpl.targetPace === 'Tenang') {
+        score += 18;
+        reasons.push(`Tempo tenang (${cpm.toFixed(1)} potong/mnt)`);
+      }
 
-    if (warmth > 0.04 && (tpl.id === 'arsip-sejarah' || tpl.id === 'dokumenter-bersih' || tpl.id === 'fakta-cepat')) {
-      score += 8;
-      reasons.push('Palet video cenderung hangat');
-    } else if (warmth < -0.02 && (tpl.id === 'sains-dinamis' || tpl.id === 'editorial-minimalis')) {
-      score += 8;
-      reasons.push('Palet video cenderung sejuk & bersih');
-    }
+      if (warmth > 0.04 && (tpl.id === 'arsip-sejarah' || tpl.id === 'dokumenter-bersih' || tpl.id === 'fakta-cepat')) {
+        score += 9;
+        reasons.push('Palet warna hangat');
+      } else if (warmth < -0.02 && (tpl.id === 'sains-dinamis' || tpl.id === 'editorial-minimalis')) {
+        score += 9;
+        reasons.push('Palet warna sejuk & bersih');
+      }
 
-    if (sat > 0.35 && tpl.id === 'fakta-cepat') {
-      score += 6;
-      reasons.push('Saturasi visual tinggi mendukung gaya kontras');
-    } else if (sat < 0.22 && (tpl.id === 'editorial-minimalis' || tpl.id === 'arsip-sejarah')) {
-      score += 6;
-      reasons.push('Saturasi rendah menjaga kesan dokumenter otentik');
+      if (sat > 0.35 && tpl.id === 'fakta-cepat') {
+        score += 6;
+        reasons.push('Saturasi tinggi / kontras kuat');
+      } else if (sat < 0.22 && (tpl.id === 'editorial-minimalis' || tpl.id === 'arsip-sejarah')) {
+        score += 6;
+        reasons.push('Saturasi rendah / editorial natural');
+      }
     }
 
     if (cadence > 0.55 && tpl.targetPace !== 'Tenang') {
-      score += 5;
-      reasons.push('Dinamika suara aktif');
+      score += 4;
     }
 
     if (refAvg) {
@@ -197,14 +219,13 @@ export function recommendTemplates({ visual, audio, category, references = [] })
     return {
       template: tpl,
       score: Math.min(99, Math.round(score)),
-      reason: reasons.slice(0, 2).join(' · ') || 'Pilihan serbaguna untuk konten edukasi 9:16',
+      reason: reasons.slice(0, 3).join(' · ') || 'Pilihan serbaguna untuk konten edukasi 9:16',
     };
   });
 
   scored.sort((a, b) => b.score - a.score);
 
   const primary = scored[0];
-  // Pilih alternatif kreatif dari FAMILY BERBEDA agar identitas visual benar-benar kontras
   const alternative =
     scored.find((s) => s.template.id !== primary.template.id && s.template.family !== primary.template.family) ||
     scored[1];
@@ -212,13 +233,15 @@ export function recommendTemplates({ visual, audio, category, references = [] })
   return {
     primary: {
       ...primary,
-      label: 'Rekomendasi Utama (Paling Sesuai)',
-      appliedRefAccent: refAvg ? references[0]?.dominantColor || null : null,
+      code: 'A',
+      label: refAvg ? 'Gaya A — Mendekati Referensi' : 'Gaya A — Paling Sesuai Konten',
+      appliedRefAccent: refAvg ? refAvg.dominantColor : null,
     },
     alternative: {
       ...alternative,
-      label: 'Alternatif Kreatif (Identitas Berbeda)',
-      reason: `Kontras gaya dari "${primary.template.name}": ${alternative.reason}`,
+      code: 'B',
+      label: 'Gaya B — Alternatif Kreatif',
+      reason: `Kontras identitas visual dari "${primary.template.name}": ${alternative.reason}`,
       appliedRefAccent: null,
     },
     referenceSummary: refAvg,

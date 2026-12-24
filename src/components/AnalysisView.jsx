@@ -1,15 +1,14 @@
-import { useEffect, useRef } from 'react';
 import {
   CheckCircle2,
   AlertTriangle,
   Loader2,
-  Clock,
   ShieldCheck,
   Sparkles,
   ArrowRight,
   Info,
   Layers,
   Fingerprint,
+  Palette,
 } from 'lucide-react';
 import { formatTime } from '../engine/deviceCheck';
 
@@ -26,39 +25,6 @@ export default function AnalysisView({
   onGoPreview,
   onGoStudio,
 }) {
-  const waveRef = useRef(null);
-
-  useEffect(() => {
-    const canvas = waveRef.current;
-    if (!canvas || !analysis?.audio?.available) return;
-    const ctx = canvas.getContext('2d');
-    const w = canvas.width;
-    const h = canvas.height;
-    const { rms, peakRms, bucketSec } = analysis.audio;
-    const dur = analysis.meta.duration || 1;
-
-    ctx.clearRect(0, 0, w, h);
-    ctx.fillStyle = '#13151a';
-    ctx.fillRect(0, 0, w, h);
-
-    for (const seg of analysis.segments || []) {
-      if (!seg.included) continue;
-      const sx = (seg.start / dur) * w;
-      const sw = (seg.duration / dur) * w;
-      ctx.fillStyle = 'rgba(232, 93, 63, 0.18)';
-      ctx.fillRect(sx, 0, sw, h);
-    }
-
-    const norm = Math.max(0.05, peakRms || 0.1);
-    const barW = Math.max(1.5, w / Math.max(1, rms.length));
-    rms.forEach((v, i) => {
-      const x = ((i * bucketSec) / dur) * w;
-      const bh = Math.max(2, (v / norm) * (h - 10));
-      ctx.fillStyle = v < 0.015 ? 'rgba(217, 155, 38, 0.55)' : '#f4f2ed';
-      ctx.fillRect(x, (h - bh) / 2, Math.max(1, barW - 0.8), bh);
-    });
-  }, [analysis]);
-
   const hasSteps = pipelineSteps && pipelineSteps.some((s) => s.status !== 'pending');
 
   if (!hasSteps && !analysis) {
@@ -66,7 +32,7 @@ export default function AnalysisView({
       <div className="panel empty-state">
         <Sparkles size={32} color="var(--text-muted)" />
         <h2>Belum Ada Hasil Analisis</h2>
-        <p className="small">Impor video di tab Studio lalu ketuk <strong>Jalankan Mode Otomatis</strong> untuk memulai 10 tahap analisis.</p>
+        <p className="small">Muat tautan YouTube di tab Studio (dan opsional video referensi gaya) lalu ketuk <strong>Jalankan Analisis Otomatis</strong>.</p>
         <button className="btn btn-primary" onClick={onGoStudio}>
           Buka Studio
         </button>
@@ -74,24 +40,26 @@ export default function AnalysisView({
     );
   }
 
+  const refSum = analysis?.templateRecs?.referenceSummary;
+
   return (
     <>
       <div className="view-header">
         <h1>Analisis & Rekomendasi</h1>
-        <p>Smart Content Analyzer, penilaian 4 dimensi, kandidat klip, originalitas, dan 2 rekomendasi template.</p>
+        <p>Analisis metadata/transkrip YouTube resmi, kandidat momen 4 dimensi, originalitas, dan rekomendasi gaya A &amp; B.</p>
       </div>
 
       <div className="notice">
         <Info size={16} />
         <div>
-          <strong>Transparansi AI Lokal:</strong> Seluruh analisis berjalan di perangkat Anda (Rp0, tanpa cloud API berbayar). Skor kandidat adalah estimasi internal, bukan prediksi pasti performa YouTube.
+          <strong>Transparansi Sumber:</strong> Analisis menggunakan metadata &amp; transkrip sah yang tersedia serta profil gaya dari video referensi Anda. Tidak ada pengunduhan video YouTube dan skor kandidat bukan jaminan viral.
         </div>
       </div>
 
       {/* 10-Stage Live Pipeline */}
       <section className="panel">
         <div className="panel-header">
-          <h2 className="panel-title">Pipeline Mode Otomatis</h2>
+          <h2 className="panel-title">Pipeline Analisis Otomatis</h2>
           <span className="panel-kicker">10 Tahap</span>
         </div>
         <div className="pipeline-list">
@@ -122,31 +90,24 @@ export default function AnalysisView({
             <section className="panel" style={{ borderColor: 'rgba(217, 155, 38, 0.45)' }}>
               <div className="panel-header">
                 <h2 className="panel-title" style={{ color: '#f4d898' }}>
-                  <AlertTriangle size={17} /> Peringatan Durasi Minimum (60 dtk)
+                  <AlertTriangle size={17} /> Peringatan Durasi (60–180 dtk)
                 </h2>
                 <span className="status-chip warn">
-                  {analysis.selectedDuration.toFixed(1)} dtk
+                  {Math.round(analysis.selectedDuration)} dtk
                 </span>
               </div>
               <p className="small" style={{ color: '#f4d898' }}>{analysis.durationGuard.message}</p>
-              <div className="divider" />
-              <div className="xs sec" style={{ fontWeight: 600 }}>Rekomendasi:</div>
-              <ul style={{ paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                {analysis.durationGuard.recommendations.map((rec, i) => (
-                  <li key={i}>{rec}</li>
-                ))}
-              </ul>
             </section>
           ) : (
             <div className="notice ok">
               <CheckCircle2 size={16} />
               <div>
-                Durasi output memenuhi standar Shorts: <strong>{formatTime(analysis.selectedDuration)}</strong> ({analysis.selectedDuration} dtk, rasio 9:16, tanpa adegan berulang).
+                Rentang target Shorts: <strong>{formatTime(analysis.selectedDuration)}</strong> ({Math.round(analysis.selectedDuration)} dtk, rasio 9:16).
               </div>
             </div>
           )}
 
-          {/* Multiple Clip Candidates + 4-Part Clip Scoring (Adaptasi NalarKa) */}
+          {/* Multiple Clip Candidates + 4-Part Scoring */}
           {analysis.clipCandidates && analysis.clipCandidates.length > 0 && (
             <section className="panel" id="panel-candidates">
               <div className="panel-header">
@@ -154,7 +115,9 @@ export default function AnalysisView({
                 <span className="panel-kicker">{analysis.clipCandidates.length} Pilihan</span>
               </div>
               <p className="xs muted">
-                Pilih kandidat sebelum masuk editor. Nilai merupakan estimasi internal (bukan jaminan viral).
+                {analysis.momentSource === 'transcript-timed'
+                  ? 'Disusun dari transkrip bertimestamp yang Anda sediakan.'
+                  : 'Tanpa transkrip bertimestamp: kandidat berupa saran jendela waktu struktural (bukan hasil baca audio YouTube).'}
               </p>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 {analysis.clipCandidates.map((cand, idx) => {
@@ -205,50 +168,51 @@ export default function AnalysisView({
             </section>
           )}
 
-          {/* Audio Waveform & Metrik Visual */}
-          <section className="panel">
+          {/* Profil Analisis Video Referensi (Gaya Editing Saja) */}
+          <section className="panel" id="panel-ref-summary">
             <div className="panel-header">
-              <h2 className="panel-title"><Clock size={16} /> Peta Audio & Visual</h2>
-              <span className="panel-kicker">{analysis.visual.cuts.length} Cut</span>
+              <h2 className="panel-title"><Palette size={16} /> Analisis Gaya Referensi</h2>
+              <span className="panel-kicker">{refSum ? `${refSum.count} Video` : 'Default'}</span>
             </div>
-            {analysis.audio.available ? (
-              <div className="waveform-box">
-                <canvas ref={waveRef} width={480} height={62} />
+            {refSum ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div className="meta-strip">
+                  <div className="meta-cell">
+                    <span className="meta-label">Ritme</span>
+                    <span className="meta-val">{refSum.paceLabel}</span>
+                  </div>
+                  <div className="meta-cell">
+                    <span className="meta-label">Potong/Mnt</span>
+                    <span className="meta-val">{refSum.cutsPerMinute.toFixed(1)}</span>
+                  </div>
+                  <div className="meta-cell">
+                    <span className="meta-label">Warna</span>
+                    <span className="meta-val" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                      <span style={{ width: 10, height: 10, borderRadius: 2, background: refSum.dominantColor, display: 'inline-block' }} />
+                      {refSum.colorMood}
+                    </span>
+                  </div>
+                </div>
+                <div className="xs sec">
+                  <strong>Framing:</strong> {refSum.framingHint} · <strong>Transisi:</strong> {refSum.transitionHint}
+                </div>
+                <div className="xs sec">
+                  <strong>Subtitle:</strong> {refSum.subtitleStyleHint} · <strong>Efek &amp; Animasi:</strong> {refSum.effectHint}
+                </div>
               </div>
             ) : (
-              <div className="notice warn">
-                <AlertTriangle size={15} />
-                <div>{analysis.audio.reason}</div>
-              </div>
+              <p className="xs muted">
+                Belum ada video referensi diunggah. Anda dapat menambahkan hingga 5 video referensi dari galeri HP di tab Studio agar Gaya A menyesuaikan langsung dengan gaya editing Anda.
+              </p>
             )}
-            <div className="meta-strip">
-              <div className="meta-cell">
-                <span className="meta-label">Potong/Mnt</span>
-                <span className="meta-val">{analysis.visual.cutsPerMinute.toFixed(1)}</span>
-              </div>
-              <div className="meta-cell">
-                <span className="meta-label">Kecerahan</span>
-                <span className="meta-val">{Math.round(analysis.visual.avgBrightness * 100)}%</span>
-              </div>
-              <div className="meta-cell">
-                <span className="meta-label">Warna</span>
-                <span className="meta-val" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                  <span style={{ width: 10, height: 10, borderRadius: 2, background: analysis.visual.dominantColor, display: 'inline-block' }} />
-                  {analysis.visual.avgWarmth > 0.03 ? 'Hangat' : analysis.visual.avgWarmth < -0.02 ? 'Sejuk' : 'Netral'}
-                </span>
-              </div>
-            </div>
           </section>
 
-          {/* 2 Rekomendasi Template Wajib */}
+          {/* 2 Rekomendasi Gaya Editing: A (Mendekati Referensi) & B (Alternatif Kreatif) */}
           <section className="panel">
             <div className="panel-header">
-              <h2 className="panel-title">Rekomendasi Template</h2>
-              <span className="panel-kicker">2 Pilihan</span>
+              <h2 className="panel-title">Rekomendasi Gaya Editing</h2>
+              <span className="panel-kicker">Gaya A &amp; B</span>
             </div>
-            <p className="xs sec">
-              Dipilih berdasarkan warna, kontras, ritme potongan, kategori otomatis{analysis.templateRecs.referenceSummary ? `, dan ${analysis.templateRecs.referenceSummary.count} video referensi Anda` : ''}.
-            </p>
             <div className="template-grid">
               {[analysis.templateRecs.primary, analysis.templateRecs.alternative].map((rec, idx) => {
                 const tpl = rec.template;
@@ -267,7 +231,7 @@ export default function AnalysisView({
                         background: `linear-gradient(180deg, ${tpl.bgGradient[0]}, ${tpl.bgGradient[1]})`,
                       }}
                     >
-                      <div className="swatch-line" style={{ width: '65%', background: tpl.accent }} />
+                      <div className="swatch-line" style={{ width: '65%', background: rec.appliedRefAccent || tpl.accent }} />
                       <div className="swatch-line" style={{ width: '90%', background: tpl.textColor, opacity: 0.7 }} />
                       <div className="swatch-line" style={{ width: '48%', background: tpl.subtitleActive, opacity: 0.9 }} />
                     </div>
@@ -285,10 +249,10 @@ export default function AnalysisView({
             </div>
           </section>
 
-          {/* Konsep & 3 Opsi Hook Non-Clickbait */}
+          {/* Konsep & 3 Opsi Hook */}
           <section className="panel">
             <div className="panel-header">
-              <h2 className="panel-title">Konsep & Hook Orisinal</h2>
+              <h2 className="panel-title">Konsep &amp; Hook Orisinal</h2>
               <span className="status-chip">{analysis.editorial.concept.category}</span>
             </div>
             {analysis.detected && (
@@ -304,20 +268,6 @@ export default function AnalysisView({
                 </div>
               </div>
             )}
-            <div className="small sec">
-              <strong style={{ color: 'var(--text-primary)' }}>Nilai Tambah:</strong> {analysis.editorial.concept.addedValue}
-            </div>
-            <div className="divider" />
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {analysis.editorial.concept.acts.map((a) => (
-                <div key={a.act} className="audit-item">
-                  <div>
-                    <div className="mono xs" style={{ color: 'var(--text-primary)', fontWeight: 600 }}>{a.act}</div>
-                    <div className="xs sec">{a.goal}</div>
-                  </div>
-                </div>
-              ))}
-            </div>
             <div className="divider" />
             <div className="field-label">Pilih Hook Pembuka (Non-Clickbait)</div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
@@ -338,7 +288,7 @@ export default function AnalysisView({
             </div>
           </section>
 
-          {/* Originalitas Konten & Kemiripan Proyek Sebelumnya */}
+          {/* Originalitas Konten */}
           {originalityReport && (
             <section className="panel" id="panel-originality">
               <div className="panel-header">
@@ -347,11 +297,6 @@ export default function AnalysisView({
                   Skor {originalityReport.score}/100
                 </span>
               </div>
-              {originalityReport.valueSignals.length > 0 && (
-                <div className="xs sec">
-                  Sinyal nilai tambah: <strong>{originalityReport.valueSignals.join(', ')}</strong>.
-                </div>
-              )}
               {originalityReport.warnings.length > 0 ? (
                 originalityReport.warnings.map((w, i) => (
                   <div key={i} className="audit-item warn">
@@ -372,7 +317,7 @@ export default function AnalysisView({
             </section>
           )}
 
-          {/* Audit Integritas Konten */}
+          {/* Audit Integritas */}
           <section className="panel">
             <div className="panel-header">
               <h2 className="panel-title"><ShieldCheck size={16} /> Audit Integritas Konten</h2>
@@ -394,7 +339,7 @@ export default function AnalysisView({
           </section>
 
           <button id="btn-go-preview" className="btn btn-primary btn-full" onClick={onGoPreview}>
-            Tinjau Preview & Edit Timeline <ArrowRight size={16} />
+            Tinjau Preview &amp; Edit Rencana <ArrowRight size={16} />
           </button>
         </>
       )}
