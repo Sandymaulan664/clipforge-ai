@@ -1,0 +1,27 @@
+{
+  "name": "CLIPFORGE AI — Mobile Shorts Clipper",
+  "short_name": "CLIPFORGE AI",
+  "description": "Aplikasi Mobile Shorts Clipper otomatis 9:16 (60–180 detik) yang berjalan lokal di browser Android tanpa laptop dan tanpa API berbayar.",
+  "lang": "id",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#101114",
+  "theme_color": "#101114",
+  "categories": ["video", "productivity", "multimedia"],
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
