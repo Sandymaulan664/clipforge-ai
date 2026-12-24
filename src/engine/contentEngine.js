@@ -762,3 +762,331 @@ export function mapOutputTimeToSource(outputTime, segments) {
     totalOutput: cursor,
   };
 }
+
+/**
+ * ============================================================================
+ * ADAPTASI NALARKA: SMART CONTENT ANALYZER, 4-PART SCORING, MULTIPLE CANDIDATES,
+ * & ORIGINALITAS KONTEN (100% lokal di browser, tanpa klaim jaminan viral)
+ * ============================================================================
+ */
+
+const ROLE_PATTERNS = {
+  opening: /\b(pernah|tahukah|bayangkan|mulai|pertanyaan|mengapa|kenapa|bagaimana|hari ini|kita bahas)\b/i,
+  fact: /\b(\d+|persen|%|tahun|abad|prinsip|penelitian|bukti|fakta|rumus|data|hukum|teori|rayleigh|jarak)\b/i,
+  conflict: /\b(tetapi|namun|padahal|ternyata|masalah|konflik|salah|bahaya|kejutan|mengejutkan|tantangan|gagal|berbeda)\b/i,
+  conclusion: /\b(jadi|kesimpulan|kesimpulannya|artinya|intinya|ringkasnya|itulah|akhirnya|pelajarannya|maknanya)\b/i,
+  filler: /\b(eee+|hmm+|anu|gitu doang|tes mic|cek suara|sebentar ya|halo semua selamat datang di channel)\b/i,
+};
+
+/**
+ * Mengklasifikasikan peran editorial sebuah segmen dari teks transkrip + energi audio/visual.
+ */
+export function classifySegmentRole({ text = '', isSilent = false, staticRatio = 0, energyScore = 0.5, index = 0 }) {
+  if (isSilent) {
+    return { role: 'Bagian Tidak Perlu', tag: 'jeda', reason: 'Audio sunyi / jeda panjang tanpa aktivitas suara.' };
+  }
+  if (text && ROLE_PATTERNS.filler.test(text) && text.split(/\s+/).length < 18) {
+    return { role: 'Bagian Tidak Perlu', tag: 'filler', reason: 'Terdeteksi sapaan/filler ringan yang bisa dipangkas.' };
+  }
+  if (text && ROLE_PATTERNS.conclusion.test(text)) {
+    return { role: 'Kesimpulan Bernilai', tag: 'kesimpulan', reason: 'Mengandung kalimat simpulan/intisari yang menutup alur.' };
+  }
+  if (text && ROLE_PATTERNS.conflict.test(text)) {
+    return { role: 'Konflik / Kejutan', tag: 'konflik', reason: 'Ada kontras, bantahan, atau temuan tak terduga.' };
+  }
+  if (text && ROLE_PATTERNS.fact.test(text)) {
+    return { role: 'Fakta / Info Penting', tag: 'fakta', reason: 'Memuat angka, tahun, prinsip, atau data penjelas.' };
+  }
+  if (index === 0 || (text && ROLE_PATTERNS.opening.test(text))) {
+    return { role: 'Pembuka Kuat', tag: 'pembuka', reason: 'Kalimat pembuka langsung memberi konteks topik.' };
+  }
+  if (staticRatio > 0.88 && energyScore < 0.35) {
+    return { role: 'Bagian Tidak Perlu', tag: 'statis', reason: 'Visual hampir diam dan energi suara rendah.' };
+  }
+  return { role: 'Pembahasan Menarik', tag: 'pembahasan', reason: 'Penjelasan inti berirama stabil & layak masuk Shorts.' };
+}
+
+/**
+ * Menghitung 4 dimensi skor kandidat klip (estimasi internal, BUKAN prediksi viral!).
+ * Bobot: Hook 30% + Content Value 30% + Context 20% + Engagement Potential 20%.
+ */
+export function scoreClipCandidate({ text = '', segments = [], duration = 60, hasTimedTranscript = false }) {
+  const words = text.split(/\s+/).filter(Boolean);
+  const firstCue = text.split(/(?<=[.!?])\s+/)[0] || '';
+  const avgAudioEnergy = segments.length > 0
+    ? segments.reduce((a, s) => a + (s.energyScore ?? 0.5), 0) / segments.length
+    : 0.5;
+  const silentCount = segments.filter((s) => s.isSilent).length;
+
+  // 1. Hook Score
+  let hook = 56 + Math.round(avgAudioEnergy * 18);
+  if (ROLE_PATTERNS.opening.test(firstCue) || /\?/.test(firstCue)) hook += 14;
+  if (ROLE_PATTERNS.conflict.test(firstCue)) hook += 8;
+  if (ROLE_PATTERNS.filler.test(firstCue)) hook -= 14;
+  if (!hasTimedTranscript) hook = Math.min(82, hook); // Jujur: tanpa teks, skor konservatif
+  hook = Math.max(30, Math.min(97, hook));
+
+  // 2. Content Value Score
+  const factMatches = (text.match(new RegExp(ROLE_PATTERNS.fact.source, 'gi')) || []).length;
+  let contentValue = 58 + Math.min(20, factMatches * 5) + Math.min(14, Math.round(words.length / 12));
+  if (silentCount > 0) contentValue -= silentCount * 6;
+  if (!hasTimedTranscript) contentValue = Math.min(78, 56 + Math.round(avgAudioEnergy * 18));
+  contentValue = Math.max(32, Math.min(97, contentValue));
+
+  // 3. Context Score (keutuhan alur & durasi 60-180s)
+  let context = 64;
+  if (duration >= 60 && duration <= 120) context += 18;
+  else if (duration > 120 && duration <= 180) context += 12;
+  else if (duration < 60) context -= 14;
+  if (ROLE_PATTERNS.conclusion.test(text)) context += 10;
+  if (segments.some((s) => s.roleTag === 'pembuka')) context += 5;
+  context = Math.max(35, Math.min(96, context));
+
+  // 4. Engagement Potential Score (estimasi internal)
+  let engagement = 55 + Math.round(avgAudioEnergy * 16);
+  if (ROLE_PATTERNS.conflict.test(text)) engagement += 11;
+  if (/\?/.test(text)) engagement += 7;
+  if (factMatches >= 2) engagement += 6;
+  if (duration >= 60 && duration <= 95) engagement += 5;
+  if (!hasTimedTranscript) engagement = Math.min(76, engagement);
+  engagement = Math.max(30, Math.min(95, engagement));
+
+  const total = Math.round(0.3 * hook + 0.3 * contentValue + 0.2 * context + 0.2 * engagement);
+
+  return {
+    hook,
+    contentValue,
+    context,
+    engagement,
+    total,
+  };
+}
+
+/**
+ * Menghasilkan MULTIPLE CLIP CANDIDATES (adaptasi NalarKa) lengkap dengan
+ * timestamp awal/akhir, judul rekomendasi, hook pembuka, ringkasan isi, alasan,
+ * peran segmen, dan 4 skor penilaian.
+ */
+export function generateClipCandidates({
+  segments = [],
+  parsedTranscript = null,
+  detectedTopic = '',
+  detectedCategory = 'Edukasi',
+  sourceDuration = 0,
+  targetDuration = 75,
+}) {
+  const safeTarget = Math.max(60, Math.min(180, Number(targetDuration) || 75));
+  const hasTimed = parsedTranscript?.mode === 'timed' && parsedTranscript.cues?.length > 0;
+
+  // Anotasi peran setiap segmen lebih dulu (Smart Content Analyzer)
+  const annotatedSegments = segments.map((seg, idx) => {
+    const segText = hasTimed
+      ? parsedTranscript.cues
+          .filter((c) => c.end > seg.start && c.start < seg.end)
+          .map((c) => c.text)
+          .join(' ')
+      : '';
+    const info = classifySegmentRole({
+      text: segText,
+      isSilent: seg.isSilent,
+      staticRatio: seg.staticRatio,
+      energyScore: seg.energyScore,
+      index: idx,
+      totalCount: segments.length,
+    });
+    return {
+      ...seg,
+      role: info.role,
+      roleTag: info.tag,
+      roleReason: info.reason,
+      excerptText: segText.slice(0, 140),
+    };
+  });
+
+  const makeCandidate = (id, segSlice, labelOverride = null) => {
+    const start = segSlice[0].start;
+    const end = segSlice[segSlice.length - 1].end;
+    const duration = Number(segSlice.reduce((a, s) => a + s.duration, 0).toFixed(1));
+    const joinedText = hasTimed
+      ? parsedTranscript.cues
+          .filter((c) => c.end > start && c.start < end)
+          .map((c) => c.text)
+          .join(' ')
+      : (parsedTranscript?.plainText || '');
+    const scores = scoreClipCandidate({
+      text: joinedText,
+      segments: segSlice,
+      duration,
+      hasTimedTranscript: hasTimed,
+    });
+
+    const firstSentence = joinedText
+      ? joinedText.replace(/\s+/g, ' ').split(/(?<=[.!?])\s+/)[0].trim()
+      : '';
+    const cleanTitle = (labelOverride || detectedTopic || 'Klip Pilihan')
+      .replace(/[.?!]+$/g, '')
+      .trim();
+
+    const hook = firstSentence && firstSentence.length <= 120
+      ? firstSentence
+      : `Poin inti tentang ${cleanTitle.toLowerCase()} yang sering terlewat.`;
+
+    const keyRoles = [...new Set(segSlice.map((s) => s.role).filter((r) => r !== 'Bagian Tidak Perlu'))];
+    const summary = joinedText
+      ? joinedText.slice(0, 140).trim() + (joinedText.length > 140 ? '...' : '')
+      : `Rentang ${Math.round(start)}–${Math.round(end)} dtk (${duration} dtk) dengan karakter audio/visual terpilih.`;
+
+    const reason =
+      keyRoles.length > 0
+        ? `Memuat ${keyRoles.slice(0, 2).join(' + ')} (estimasi skor ${scores.total}/100).`
+        : `Dipilih dari energi audio & stabilitas visual segmen (estimasi skor ${scores.total}/100).`;
+
+    const segIds = new Set(segSlice.map((s) => s.id));
+
+    return {
+      id,
+      title: cleanTitle,
+      hook,
+      summary,
+      reason,
+      start: Number(start.toFixed(1)),
+      end: Number(end.toFixed(1)),
+      duration,
+      scores,
+      roles: keyRoles,
+      segmentIds: [...segIds],
+      category: detectedCategory,
+    };
+  };
+
+  const candidates = [];
+  if (annotatedSegments.length === 0) {
+    return { annotatedSegments, candidates };
+  }
+
+  // Jika video pendek (<= safeTarget + 15s), hasilkan 1 kandidat penuh jujur tanpa loop/duplikasi!
+  if (sourceDuration <= safeTarget + 15 || annotatedSegments.length <= 2) {
+    const activeSlice = annotatedSegments.filter((s) => !s.isSilent);
+    const chosen = activeSlice.length >= 1 ? activeSlice : annotatedSegments;
+    candidates.push(makeCandidate('cand-1', chosen, detectedTopic || 'Kandidat Utama'));
+    return { annotatedSegments, candidates };
+  }
+
+  // Bentuk beberapa kandidat jendela berurutan yang tidak sepenuhnya sama (maks 5 kandidat)
+  let i = 0;
+  while (i < annotatedSegments.length && candidates.length < 5) {
+    let acc = 0;
+    const slice = [];
+    for (let j = i; j < annotatedSegments.length; j++) {
+      const seg = annotatedSegments[j];
+      if (acc + seg.duration > 180) break;
+      slice.push(seg);
+      acc += seg.duration;
+      if (acc >= safeTarget && acc >= 60) break;
+    }
+    if (slice.length > 0 && (acc >= 45 || candidates.length === 0)) {
+      const roleHint = slice.find((s) => s.roleTag === 'fakta' || s.roleTag === 'konflik' || s.roleTag === 'kesimpulan');
+      const candTitle = roleHint
+        ? `${detectedTopic || 'Shorts'} — ${roleHint.role}`
+        : `${detectedTopic || 'Shorts'} (Bagian #${candidates.length + 1})`;
+      candidates.push(makeCandidate(`cand-${candidates.length + 1}`, slice, candTitle));
+    }
+    // Geser ~50% jendela untuk variasi kandidat
+    const step = Math.max(1, Math.floor(slice.length / 2));
+    i += step;
+  }
+
+  // Urutkan berdasarkan skor total tertinggi
+  candidates.sort((a, b) => b.scores.total - a.scores.total);
+  return { annotatedSegments, candidates };
+}
+
+function tokenize(str) {
+  return new Set(
+    (str || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length >= 3)
+  );
+}
+
+function jaccardSimilarity(a, b) {
+  const sa = tokenize(a);
+  const sb = tokenize(b);
+  if (sa.size === 0 || sb.size === 0) return 0;
+  let inter = 0;
+  for (const w of sa) if (sb.has(w)) inter++;
+  return inter / (sa.size + sb.size - inter);
+}
+
+/**
+ * Pemeriksaan Originalitas Konten:
+ * - Keutuhan konteks & nilai tambah editing
+ * - Pengulangan hook/kandidat yang terlalu mirip
+ * - Kemiripan judul/topik terhadap proyek tersimpan sebelumnya di IndexedDB
+ * (Bukan jaminan bebas klaim hak cipta atau monetisasi YouTube.)
+ */
+export function checkOriginalityAndSimilarity({
+  topic = '',
+  hook = '',
+  candidates = [],
+  savedProjects = [],
+  subtitleCount = 0,
+  hasVoiceover = false,
+}) {
+  const warnings = [];
+  const recommendations = [];
+  let maxSim = 0;
+  let similarTitle = null;
+
+  for (const proj of savedProjects || []) {
+    const sim = jaccardSimilarity(topic, proj.title || '');
+    if (sim > maxSim) {
+      maxSim = sim;
+      similarTitle = proj.title;
+    }
+  }
+
+  if (maxSim >= 0.55 && similarTitle) {
+    warnings.push(`Topik sangat mirip (${Math.round(maxSim * 100)}%) dengan proyek tersimpan "${similarTitle}".`);
+    recommendations.push('Gunakan sudut pandang, hook pertanyaan, atau rangkuman angka berbeda agar tidak terasa berulang.');
+  }
+
+  // Cek kemiripan hook antar kandidat
+  if (candidates.length >= 2) {
+    let dupPairs = 0;
+    for (let i = 0; i < candidates.length; i++) {
+      for (let j = i + 1; j < candidates.length; j++) {
+        if (jaccardSimilarity(candidates[i].hook, candidates[j].hook) >= 0.7) {
+          dupPairs++;
+        }
+      }
+    }
+    if (dupPairs > 0) {
+      warnings.push(`Terdeteksi ${dupPairs} pasang kandidat memiliki kalimat hook yang sangat mirip.`);
+      recommendations.push('Ubah kalimat pembuka di tab Preview agar tiap Shorts memiliki pembeda yang jelas.');
+    }
+  }
+
+  // Cek nilai tambah
+  const valueSignals = [];
+  if (subtitleCount >= 3) valueSignals.push('subtitle terstruktur');
+  if (hasVoiceover) valueSignals.push('narasi voiceover orisinal');
+  if (hook && hook.length >= 18) valueSignals.push('hook pembuka ringkas');
+  if (valueSignals.length < 2) {
+    recommendations.push('Tambahkan subtitle yang disunting atau rekam narasi singkat untuk meningkatkan nilai tambah.');
+  }
+
+  const score = Math.max(40, Math.min(100, 92 - warnings.length * 14 + (hasVoiceover ? 5 : 0)));
+
+  return {
+    score,
+    maxSimilarityPct: Math.round(maxSim * 100),
+    similarTitle,
+    warnings,
+    recommendations,
+    valueSignals,
+    disclaimer: 'Pemeriksaan ini bersifat panduan editorial internal — bukan jaminan bebas klaim hak cipta atau otomatis memenuhi monetisasi YouTube.',
+  };
+}

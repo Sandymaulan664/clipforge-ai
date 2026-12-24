@@ -40,6 +40,9 @@ export default function ExportView({
   voiceoverBlob,
   sourceVolume,
   voiceoverVolume,
+  reframeSettings,
+  subtitleSettings,
+  transition,
   isApproved,
   copyrightConfirmed,
   savedProjects,
@@ -105,6 +108,9 @@ export default function ExportView({
         voiceoverBlob,
         sourceVolume,
         voiceoverVolume,
+        reframeSettings,
+        subtitleSettings,
+        transition,
         resolution,
         speedMode,
         signal: controller.signal,
@@ -199,6 +205,72 @@ export default function ExportView({
           </div>
         )}
       </section>
+
+      {/* Quality Check Pra-Ekspor (Adaptasi NalarKa) */}
+      {(() => {
+        const denseSub = subtitleCues.some((c) => {
+          const d = Math.max(0.5, c.end - c.start);
+          return (c.text || '').length / d > 24;
+        });
+        const faceChecked = reframeSettings?.faceStatus?.detected;
+        const checks = [
+          { ok: true, label: 'Rasio video vertikal 9:16' },
+          { ok: true, label: `Resolusi target ${resolution === '1080p' ? '1080×1920' : '720×1280'} @ 30 FPS` },
+          {
+            ok: totalDuration >= 60 && totalDuration <= 180,
+            label: totalDuration >= 60 && totalDuration <= 180
+              ? `Durasi valid (${Math.round(totalDuration)} dtk)`
+              : `Durasi di luar standar 60–180 dtk (${Math.round(totalDuration)} dtk)`,
+          },
+          {
+            ok: Boolean(capabilities?.aacAudio || speedMode === 'mediarecorder'),
+            label: capabilities?.aacAudio
+              ? 'Sinkronisasi audio AAC siap'
+              : 'Audio AAC tidak tersedia di browser uji ini',
+          },
+          {
+            ok: subtitleCues.length > 0 && !denseSub,
+            label: subtitleCues.length === 0
+              ? 'Subtitle belum tersedia'
+              : denseSub
+                ? 'Sebagian baris subtitle cukup padat (>24 kar/dtk)'
+                : `Keterbacaan subtitle baik (${subtitleCues.length} baris)`,
+          },
+          {
+            ok: Boolean(faceChecked || reframeSettings?.manualActive || reframeSettings?.mode === 'fit-blur'),
+            label: faceChecked
+              ? 'Posisi wajah terdeteksi & disesuaikan'
+              : reframeSettings?.manualActive
+                ? 'Posisi crop manual sudah diatur'
+                : reframeSettings?.mode === 'fit-blur'
+                  ? 'Mode Fit Blur menjaga seluruh frame aman'
+                  : 'Cek posisi wajah/objek di Preview sebelum ekspor',
+          },
+          {
+            ok: Boolean(capabilities?.canExportMp4WebCodecs || capabilities?.hasMediaRecorder),
+            label: capabilities?.canExportMp4WebCodecs
+              ? 'Encoder WebCodecs H.264 siap'
+              : 'Fallback MediaRecorder siap',
+          },
+        ];
+        const passCount = checks.filter((c) => c.ok).length;
+        return (
+          <section className="panel" id="panel-quality-check">
+            <div className="panel-header">
+              <h2 className="panel-title"><ShieldCheck size={16} /> Quality Check</h2>
+              <span className={`status-chip ${passCount >= 6 ? 'ok' : 'warn'}`}>{passCount}/{checks.length} Lolos</span>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+              {checks.map((ck, i) => (
+                <div key={i} className={`audit-item ${ck.ok ? 'pass' : 'warn'}`} style={{ padding: '6px 9px' }}>
+                  {ck.ok ? <CheckCircle2 size={14} /> : <AlertTriangle size={14} />}
+                  <span className="xs">{ck.label}</span>
+                </div>
+              ))}
+            </div>
+          </section>
+        );
+      })()}
 
       {/* Render Config */}
       <section className="panel">
@@ -352,11 +424,16 @@ export default function ExportView({
             <AlertTriangle size={16} />
             <div>
               <div><strong>Rendering Gagal:</strong> {renderError}</div>
-              {resolution === '1080p' && (
-                <button className="btn btn-sm" style={{ marginTop: 8 }} onClick={() => setResolution('720p')}>
-                  Beralih ke 720p Aman
+              <div className="btn-row" style={{ marginTop: 8 }}>
+                <button className="btn btn-sm" onClick={handleStartRender}>
+                  Coba Lagi
                 </button>
-              )}
+                {resolution === '1080p' && (
+                  <button className="btn btn-sm" onClick={() => setResolution('720p')}>
+                    Beralih ke 720p Aman
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         )}

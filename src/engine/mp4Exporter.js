@@ -250,6 +250,9 @@ async function exportSequentialWebCodecs({
   fps,
   bitrate,
   playbackRateTarget = 1.0,
+  reframeSettings = null,
+  subtitleSettings = null,
+  transition = 'cut',
   signal,
   onProgress,
 }) {
@@ -351,6 +354,7 @@ async function exportSequentialWebCodecs({
     category,
     hookText,
     referenceAccent,
+    subtitleSettings,
   });
 
   const videoUrl = URL.createObjectURL(sourceFile);
@@ -374,7 +378,7 @@ async function exportSequentialWebCodecs({
     return null;
   };
 
-  const encodeCurrentCanvasAtIndex = async (frameIdx, seg, outTime) => {
+  const encodeCurrentCanvasAtIndex = async (frameIdx, seg, outTime, localSegTime = null) => {
     const activeCue = findCueFast(outTime);
     renderShortFrameFast({
       ctx,
@@ -386,6 +390,9 @@ async function exportSequentialWebCodecs({
       segment: seg,
       activeCue,
       hookText,
+      reframeSettings,
+      transition,
+      localSegTime,
     });
 
     const vf = new VideoFrame(canvas, {
@@ -470,7 +477,7 @@ async function exportSequentialWebCodecs({
           // sehingga durasi & sinkronisasi audio-video tetap 100% akurat!
           let encodedAny = false;
           while (nextFrameIndex <= targetIdxForNow && nextFrameIndex < segEndTargetFrame) {
-            await encodeCurrentCanvasAtIndex(nextFrameIndex, seg, nextFrameIndex / fps);
+            await encodeCurrentCanvasAtIndex(nextFrameIndex, seg, nextFrameIndex / fps, localTime);
             nextFrameIndex++;
             encodedAny = true;
             // Cegah stall panjang jika terjadi gap besar
@@ -652,6 +659,9 @@ async function exportWithMediaRecorder({
   height,
   fps,
   bitrate,
+  reframeSettings = null,
+  subtitleSettings = null,
+  transition = 'cut',
   signal,
   onProgress,
 }) {
@@ -694,6 +704,7 @@ async function exportWithMediaRecorder({
     category,
     hookText,
     referenceAccent,
+    subtitleSettings,
   });
 
   const canvasStream = canvas.captureStream(fps);
@@ -794,6 +805,9 @@ async function exportWithMediaRecorder({
             segment: seg,
             activeCue: findCue(outTime),
             hookText,
+            reframeSettings,
+            transition,
+            localSegTime: local,
           });
 
           const now = performance.now();

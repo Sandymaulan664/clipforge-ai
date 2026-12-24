@@ -1,18 +1,11 @@
 /**
  * Renderer Kanvas 9:16 Tunggal (WYSIWYG) — Dioptimalkan untuk Android RAM 6 GB.
- *
- * Optimasi utama (tanpa mengorbankan tampilan):
- * 1. Downscaled Bokeh Blur: latar blur dirender ke canvas mini 48x85 (250x lebih
- *    sedikit piksel daripada 720x1280) lalu diperbesar halus — menggantikan CSS
- *    filter `blur(22px)` yang sangat lambat di GPU/CPU Android.
- * 2. Offscreen Layer Caching:
- *    - `bgCanvas`: gradien latar statis (1x di awal).
- *    - `staticCanvas`: vignette, badge kategori, judul, watermark (1x di awal).
- *    - `hookCanvas`: kartu hook (1x di awal, cukup atur globalAlpha).
- *    - `subCanvas`: hanya digambar ulang saat cue aktif atau kata aktif berubah.
- * 3. Tanpa `ctx.filter` berat per frame pada mode render cepat (menggantikan filter
- *    CSS dengan overlay warna tipis ter-cache).
+ * Mendukung Smart Reframe 9:16 (cropX/cropY/zoom/mode), Smart Subtitle
+ * (font, ukuran, posisi, gaya, sorot kata penting), dan transisi Cut/Fade.
+ * Tetap menggunakan downscaled bokeh blur 48x85 + offscreen layer cache!
  */
+
+import { isImportantSubtitleWord } from './smartReframe';
 
 function roundRect(ctx, x, y, w, h, r) {
   const rad = Math.min(r, w / 2, h / 2);
@@ -51,9 +44,6 @@ function makeCanvas(w, h, alpha = true) {
   return { canvas: c, ctx };
 }
 
-/**
- * Ekstrak tint ringan dari string filter template agar tidak memakai ctx.filter lambat.
- */
 function getTemplateTint(template) {
   const f = template?.filterCss || '';
   if (/sepia\(0\.2/.test(f)) return 'rgba(182, 128, 68, 0.12)';
@@ -62,9 +52,174 @@ function getTemplateTint(template) {
   return null;
 }
 
+function resolveFontFamily(key) {
+  if (key === 'display') return '"Space Grotesk", sans-serif';
+  if (key === 'mono') return '"JetBrains Mono", monospace';
+  return '"Inter", sans-serif';
+}
+
+function resolveFontSize(sizeKey, scale) {
+  const base = sizeKey === 'sm' ? 25 : sizeKey === 'lg' ? 37 : 31;
+  return Math.round(base * scale);
+}
+
+function drawSubtitleBox({ ctx, width, subCanvasH, cue, activeWordIdx, template, accent, scale, subtitleSettings }) {
+  const fontFam = resolveFontFamily(subtitleSettings?.fontFamily);
+  const fontSize = resolveFontSize(subtitleSettings?.fontSize, scale);
+  const styleMode = subtitleSettings?.style || 'box';
+  const emphasize = subtitleSettings?.emphasizeKeywords !== false;
+
+  ctx.font = `700 ${fontSize}px ${fontFam}`;
+  const maxSubW = width - 104 * scale;
+  const lines = wrapText(ctx, cue.text, maxSubW).slice(0, 3);
+  const lineH = fontSize * 1.32;
+  const totalH = lines.length * lineH + 26 * scale;
+
+  let maxLineW = 0;
+  for (const l of lines) maxLineW = Math.max(maxLineW, ctx.measureText(l).width);
+  const boxW = Math.min(width - 64 * scale, maxLineW + 44 * scale);
+  const boxX = (width - boxW) / 2;
+  const boxY = Math.max(4, subCanvasH - totalH - 8 * scale);
+
+  if (styleMode === 'box') {
+    ctx.fillStyle = template?.subtitleBg || 'rgba(12, 13, 17, 0.84)';
+    roundRect(ctx, boxX, boxY, boxW, totalH, 12 * scale);
+    ctx.fill();
+  } else if (styleMode === 'accent') {
+    ctx.fillStyle = 'rgba(12, 13, 17, 0.88)';
+    roundRect(ctx, boxX, boxY, boxW, totalH, 12 * scale);
+    ctx.fill();
+    ctx.fillStyle = accent;
+    roundRect(ctx, boxX, boxY + totalH - 5 * scale, boxW, 5 * scale, 2 * scale);
+    ctx.fill();
+  }
+
+  ctx.textBaseline = 'top';
+  ctx.textAlign = 'left';
+  let globalWordCursor = 0;
+
+  lines.forEach((line, lineIdx) => {
+    const lw = ctx.measureText(line).width;
+    let cursorX = (width - lw) / 2;
+    const ly = boxY + 13 * scale + lineIdx * lineH;
+    const lineWords = line.split(' ');
+    lineWords.forEach((w, wi) => {
+      const isCurrent = globalWordCursor === activeWordIdx;
+      const isKeyword = emphasize && isImportantSubtitleWord(w);
+
+      if (styleMode === 'outline') {
+        ctx.lineWidth = Math.max(2, 5 * scale);
+        ctx.strokeStyle = 'rgba(8, 9, 12, 0.94)';
+        ctx.lineJoin = 'round';
+        ctx.strokeText(w, cursorX, ly);
+      }
+
+      if (isCurrent) {
+        ctx.fillStyle = template?.subtitleActive || accent;
+      } else if (isKeyword) {
+        ctx.fillStyle = '#FFE08A';
+      } else {
+        ctx.fillStyle = template?.textColor || '#FFFFFF';
+      }
+      ctx.fillText(w, cursorX, ly);
+      cursorX += ctx.measureText(w + (wi < lineWords.length - 1 ? ' ' : '')).width;
+      globalWordCursor++;
+    });
+  });
+}
+
+function resolveCropMode(template, reframeSettings, srcRatio) {
+  const manualMode = reframeSettings?.mode || 'template';
+  if (manualMode === 'cover') return 'cover-smart';
+  if (manualMode === 'fit-blur') return 'contain-blur';
+  if (srcRatio <= 0.9) return 'cover-smart';
+  return template?.cropMode || 'contain-blur';
+}
+
+function drawVideoLayer({ ctx, width, height, scale, videoEl, template, segment, outputTime, reframeSettings, blurBuf }) {
+  const vw = videoEl?.videoWidth || 0;
+  const vh = videoEl?.videoHeight || 0;
+  if (vw <= 0 || vh <= 0 || videoEl.readyState < 2) return false;
+
+  const srcRatio = vw / vh;
+  const dstRatio = width / height;
+  const segDur = segment?.duration || 1;
+  const progressInSeg = Math.max(0, Math.min(1, (outputTime % segDur) / segDur));
+  const autoZoom = 1 + ((template?.motionZoom || 1.03) - 1) * progressInSeg;
+  const userZoom = Math.max(1.0, Math.min(1.6, reframeSettings?.zoom ?? 1.0));
+  const zoom = autoZoom * userZoom;
+
+  const cropMode = resolveCropMode(template, reframeSettings, srcRatio);
+  const focusX = reframeSettings?.manualActive ? (reframeSettings.cropX ?? 0.5) : (segment?.focusX ?? 0.5);
+  const focusY = reframeSettings?.manualActive ? (reframeSettings.cropY ?? 0.5) : 0.5;
+
+  if (cropMode === 'cover-smart') {
+    let drawW = width;
+    let drawH = height;
+    if (srcRatio > dstRatio) {
+      drawH = height * zoom;
+      drawW = drawH * srcRatio;
+    } else {
+      drawW = width * zoom;
+      drawH = drawW / srcRatio;
+    }
+    const maxShiftX = Math.max(0, drawW - width);
+    const maxShiftY = Math.max(0, drawH - height);
+    const dx = -maxShiftX * Math.max(0, Math.min(1, focusX));
+    const dy = -maxShiftY * Math.max(0, Math.min(1, focusY));
+    ctx.drawImage(videoEl, dx, dy, drawW, drawH);
+  } else if (cropMode === 'contain-matte') {
+    const pad = 28 * scale;
+    const maxW = width - pad * 2;
+    const maxH = height * 0.56;
+    let dw = maxW * Math.min(1.2, userZoom);
+    let dh = dw / srcRatio;
+    if (dh > maxH) {
+      dh = maxH;
+      dw = dh * srcRatio;
+    }
+    const dx = (width - dw) / 2;
+    const dy = height * 0.22 + (maxH - dh) / 2;
+    ctx.fillStyle = 'rgba(0,0,0,0.48)';
+    ctx.fillRect(dx - 6 * scale, dy - 6 * scale, dw + 12 * scale, dh + 12 * scale);
+    ctx.drawImage(videoEl, dx, dy, dw, dh);
+  } else {
+    // Downscaled bokeh blur (48x85) — 250x lebih cepat dari CSS blur(22px)!
+    const bw = blurBuf.canvas.width;
+    const bh = blurBuf.canvas.height;
+    const miniW = bh * srcRatio;
+    blurBuf.ctx.drawImage(videoEl, (bw - miniW) / 2, 0, miniW, bh);
+
+    ctx.save();
+    ctx.globalAlpha = 0.36;
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(blurBuf.canvas, 0, 0, width, height);
+    ctx.restore();
+
+    const fitW = width * Math.min(1.35, userZoom);
+    const fitH = fitW / srcRatio;
+    const shiftX = (0.5 - focusX) * width * 0.35;
+    const shiftY = (0.5 - focusY) * height * 0.16;
+    const dy = height * 0.44 - fitH / 2 + shiftY;
+    ctx.drawImage(videoEl, (width - fitW) / 2 + shiftX, dy, fitW, fitH);
+  }
+
+  return true;
+}
+
+function getSubtitleBottomY(height, scale, template, subtitleSettings, showHook) {
+  const pos = subtitleSettings?.position || 'bottom';
+  if (pos === 'top') return height * 0.30;
+  if (pos === 'center') return showHook ? height * 0.48 : height * 0.56;
+  return showHook
+    ? height - 96 * scale
+    : template?.captionPosition === 'mid-lower'
+      ? height * 0.85
+      : height * 0.89;
+}
+
 /**
- * Membuat cache layer statis + buffer blur mini sekali saja per sesi render.
- * Sangat menghemat CPU/GPU & baterai di POCO X6 (RAM 6 GB).
+ * Cache layer offscreen untuk render cepat 30 FPS di POCO X6 RAM 6 GB.
  */
 export function createFrameLayerCache({
   width,
@@ -74,11 +229,11 @@ export function createFrameLayerCache({
   category,
   hookText,
   referenceAccent = null,
+  subtitleSettings = null,
 }) {
   const scale = width / 720;
   const accent = referenceAccent || template?.accent || '#E85D3F';
 
-  // 1. Latar gradien statis (opaque)
   const bg = makeCanvas(width, height, false);
   const bgColors = template?.bgGradient || ['#141518', '#0c0d10'];
   const bgGrad = bg.ctx.createLinearGradient(0, 0, 0, height);
@@ -87,11 +242,9 @@ export function createFrameLayerCache({
   bg.ctx.fillStyle = bgGrad;
   bg.ctx.fillRect(0, 0, width, height);
 
-  // 2. Buffer blur mini (48x85) — 250x lebih cepat daripada CSS blur(22px)
   const blurBuf = makeCanvas(48, 85, false);
   blurBuf.ctx.imageSmoothingEnabled = true;
 
-  // 3. Static HUD overlay (vignette + optional tint + badge + judul + watermark)
   const hud = makeCanvas(width, height, true);
   const hctx = hud.ctx;
 
@@ -144,7 +297,6 @@ export function createFrameLayerCache({
   hctx.textBaseline = 'bottom';
   hctx.fillText('CLIPFORGE AI', width - 40 * scale, height - 52 * scale);
 
-  // 4. Pre-render kartu Hook (dipakai hanya di 0–4.5 dtk)
   let hookLayer = null;
   if (hookText) {
     hookLayer = makeCanvas(width, Math.ceil(height * 0.28), true);
@@ -178,12 +330,13 @@ export function createFrameLayerCache({
     });
   }
 
-  // 5. Subtitle layer cache (diperbarui hanya saat cue atau activeWordIdx berubah)
-  const subBuf = makeCanvas(width, Math.ceil(height * 0.24), true);
+  const subBuf = makeCanvas(width, Math.ceil(height * 0.26), true);
   let lastSubKey = '';
 
-  const updateSubtitleCache = (cue, activeWordIdx, isHookVisible) => {
-    const key = cue ? `${cue.id}|${cue.text}|${activeWordIdx}|${isHookVisible ? 1 : 0}` : 'NONE';
+  const updateSubtitleCache = (cue, activeWordIdx) => {
+    const key = cue
+      ? `${cue.id}|${cue.text}|${activeWordIdx}|${subtitleSettings?.style}|${subtitleSettings?.fontSize}|${subtitleSettings?.fontFamily}|${subtitleSettings?.emphasizeKeywords}`
+      : 'NONE';
     if (key === lastSubKey) return { hasSub: Boolean(cue && cue.text) };
     lastSubKey = key;
 
@@ -191,42 +344,17 @@ export function createFrameLayerCache({
     sctx.clearRect(0, 0, subBuf.canvas.width, subBuf.canvas.height);
     if (!cue || !cue.text) return { hasSub: false };
 
-    const fontSize = Math.round(31 * scale);
-    sctx.font = `700 ${fontSize}px "Inter", sans-serif`;
-    const maxSubW = width - 112 * scale;
-    const lines = wrapText(sctx, cue.text, maxSubW).slice(0, 3);
-    const lineH = fontSize * 1.32;
-    const totalH = lines.length * lineH + 26 * scale;
-
-    let maxLineW = 0;
-    for (const l of lines) maxLineW = Math.max(maxLineW, sctx.measureText(l).width);
-    const boxW = Math.min(width - 68 * scale, maxLineW + 44 * scale);
-    const boxX = (width - boxW) / 2;
-    const boxY = Math.max(4, subBuf.canvas.height - totalH - 8 * scale);
-
-    sctx.fillStyle = template?.subtitleBg || 'rgba(12, 13, 17, 0.82)';
-    roundRect(sctx, boxX, boxY, boxW, totalH, 12 * scale);
-    sctx.fill();
-
-    sctx.textBaseline = 'top';
-    let globalWordCursor = 0;
-    lines.forEach((line, lineIdx) => {
-      const lw = sctx.measureText(line).width;
-      let cursorX = (width - lw) / 2;
-      const ly = boxY + 13 * scale + lineIdx * lineH;
-      const lineWords = line.split(' ');
-      lineWords.forEach((w, wi) => {
-        const isCurrent = globalWordCursor === activeWordIdx;
-        sctx.fillStyle = isCurrent
-          ? template?.subtitleActive || accent
-          : template?.textColor || '#FFFFFF';
-        sctx.textAlign = 'left';
-        sctx.fillText(w, cursorX, ly);
-        cursorX += sctx.measureText(w + (wi < lineWords.length - 1 ? ' ' : '')).width;
-        globalWordCursor++;
-      });
+    drawSubtitleBox({
+      ctx: sctx,
+      width,
+      subCanvasH: subBuf.canvas.height,
+      cue,
+      activeWordIdx,
+      template,
+      accent,
+      scale,
+      subtitleSettings,
     });
-
     return { hasSub: true };
   };
 
@@ -240,28 +368,18 @@ export function createFrameLayerCache({
     blurBuf,
     hookCanvas: hookLayer?.canvas || null,
     subCanvas: subBuf.canvas,
+    subtitleSettings,
     updateSubtitleCache,
     dispose() {
-      bg.canvas.width = 0;
-      bg.canvas.height = 0;
-      blurBuf.canvas.width = 0;
-      blurBuf.canvas.height = 0;
-      hud.canvas.width = 0;
-      hud.canvas.height = 0;
-      if (hookLayer) {
-        hookLayer.canvas.width = 0;
-        hookLayer.canvas.height = 0;
-      }
-      subBuf.canvas.width = 0;
-      subBuf.canvas.height = 0;
+      bg.canvas.width = 0; bg.canvas.height = 0;
+      blurBuf.canvas.width = 0; blurBuf.canvas.height = 0;
+      hud.canvas.width = 0; hud.canvas.height = 0;
+      if (hookLayer) { hookLayer.canvas.width = 0; hookLayer.canvas.height = 0; }
+      subBuf.canvas.width = 0; subBuf.canvas.height = 0;
     },
   };
 }
 
-/**
- * Menggambar satu frame super cepat menggunakan cache layer.
- * Dipakai untuk ekspor MP4 30 FPS di POCO X6 RAM 6 GB.
- */
 export function renderShortFrameFast({
   ctx,
   cache,
@@ -272,77 +390,43 @@ export function renderShortFrameFast({
   segment,
   activeCue,
   hookText,
+  reframeSettings = null,
+  transition = 'cut',
+  localSegTime = null,
 }) {
   const { width, height, scale, accent } = cache;
 
-  // 1. Latar gradien statis (1 blit)
   ctx.drawImage(cache.bgCanvas, 0, 0);
 
-  // 2. Video sumber tanpa CSS blur / CSS filter berat
-  const vw = videoEl?.videoWidth || 0;
-  const vh = videoEl?.videoHeight || 0;
-  if (vw > 0 && vh > 0 && videoEl.readyState >= 2) {
-    const srcRatio = vw / vh;
-    const dstRatio = width / height;
-    const segDur = segment?.duration || 1;
-    const progressInSeg = Math.max(0, Math.min(1, (outputTime % segDur) / segDur));
-    const zoom = 1 + ((template?.motionZoom || 1.03) - 1) * progressInSeg;
+  drawVideoLayer({
+    ctx,
+    width,
+    height,
+    scale,
+    videoEl,
+    template,
+    segment,
+    outputTime,
+    reframeSettings,
+    blurBuf: cache.blurBuf,
+  });
 
-    if (template?.cropMode === 'cover-smart' || srcRatio <= 0.9) {
-      let drawW = width;
-      let drawH = height;
-      if (srcRatio > dstRatio) {
-        drawH = height * zoom;
-        drawW = drawH * srcRatio;
-      } else {
-        drawW = width * zoom;
-        drawH = drawW / srcRatio;
-      }
-      const focusX = segment?.focusX ?? 0.5;
-      const maxShiftX = Math.max(0, drawW - width);
-      const dx = -maxShiftX * Math.max(0, Math.min(1, focusX));
-      const dy = (height - drawH) * 0.5;
-      ctx.drawImage(videoEl, dx, dy, drawW, drawH);
-    } else if (template?.cropMode === 'contain-matte') {
-      const pad = 28 * scale;
-      const maxW = width - pad * 2;
-      const maxH = height * 0.56;
-      let dw = maxW;
-      let dh = dw / srcRatio;
-      if (dh > maxH) {
-        dh = maxH;
-        dw = dh * srcRatio;
-      }
-      const dx = (width - dw) / 2;
-      const dy = height * 0.22 + (maxH - dh) / 2;
-      ctx.fillStyle = 'rgba(0,0,0,0.48)';
-      ctx.fillRect(dx - 6 * scale, dy - 6 * scale, dw + 12 * scale, dh + 12 * scale);
-      ctx.drawImage(videoEl, dx, dy, dw, dh);
-    } else {
-      // Downscaled bokeh blur trick (250x lebih cepat dari CSS blur(22px)!)
-      const bctx = cache.blurBuf.ctx;
-      const bw = cache.blurBuf.canvas.width;
-      const bh = cache.blurBuf.canvas.height;
-      const miniW = bh * srcRatio;
-      bctx.drawImage(videoEl, (bw - miniW) / 2, 0, miniW, bh);
-
-      ctx.save();
-      ctx.globalAlpha = 0.36;
-      ctx.imageSmoothingEnabled = true;
-      ctx.drawImage(cache.blurBuf.canvas, 0, 0, width, height);
-      ctx.restore();
-
-      const fitW = width * (zoom > 1.01 ? Math.min(1.03, zoom) : 1);
-      const fitH = fitW / srcRatio;
-      const dy = height * 0.44 - fitH / 2;
-      ctx.drawImage(videoEl, (width - fitW) / 2, dy, fitW, fitH);
+  // Transisi fade halus antar segmen bila diaktifkan
+  if (transition === 'fade' && segment && localSegTime !== null) {
+    const fadeDur = 0.25;
+    let fadeAlpha = 0;
+    if (localSegTime < fadeDur) fadeAlpha = Math.max(fadeAlpha, 1 - localSegTime / fadeDur);
+    if (segment.duration - localSegTime < fadeDur) {
+      fadeAlpha = Math.max(fadeAlpha, 1 - (segment.duration - localSegTime) / fadeDur);
+    }
+    if (fadeAlpha > 0.01) {
+      ctx.fillStyle = `rgba(10, 11, 14, ${(fadeAlpha * 0.72).toFixed(2)})`;
+      ctx.fillRect(0, 0, width, height);
     }
   }
 
-  // 3. HUD statis (vignette + badge + judul + watermark = 1 blit!)
   ctx.drawImage(cache.hudCanvas, 0, 0);
 
-  // 4. Kartu Hook ter-cache (0–4.5 dtk)
   const showHook = Boolean(outputTime < 4.5 && hookText && cache.hookCanvas);
   if (showHook) {
     const fadeIn = Math.min(1, outputTime / 0.35);
@@ -354,24 +438,18 @@ export function renderShortFrameFast({
     ctx.restore();
   }
 
-  // 5. Subtitle ter-cache (hanya render ulang saat kata/cue berubah!)
   if (activeCue && activeCue.text) {
     const cueDur = Math.max(0.4, activeCue.end - activeCue.start);
     const cueProg = Math.max(0, Math.min(1, (outputTime - activeCue.start) / cueDur));
     const wordCount = activeCue.text.split(/\s+/).filter(Boolean).length;
     const activeWordIdx = Math.min(Math.max(0, wordCount - 1), Math.floor(cueProg * wordCount));
-    const { hasSub } = cache.updateSubtitleCache(activeCue, activeWordIdx, showHook);
+    const { hasSub } = cache.updateSubtitleCache(activeCue, activeWordIdx);
     if (hasSub) {
-      const subBottomY = showHook
-        ? height - 96 * scale
-        : template?.captionPosition === 'mid-lower'
-          ? height * 0.85
-          : height * 0.89;
+      const subBottomY = getSubtitleBottomY(height, scale, template, cache.subtitleSettings, showHook);
       ctx.drawImage(cache.subCanvas, 0, Math.round(subBottomY - cache.subCanvas.height));
     }
   }
 
-  // 6. Progress bar (1 fillRect)
   const overallProg = totalDuration > 0 ? Math.max(0, Math.min(1, outputTime / totalDuration)) : 0;
   if (template?.progressStyle === 'top-bar') {
     ctx.fillStyle = 'rgba(255,255,255,0.18)';
@@ -387,7 +465,7 @@ export function renderShortFrameFast({
 }
 
 /**
- * Wrapper WYSIWYG untuk Live Preview (juga ikut cepat dengan downscaled blur!).
+ * Wrapper WYSIWYG untuk Live Preview (menggunakan fungsi yang identik dengan ekspor!).
  */
 export function renderShortFrame({
   ctx,
@@ -404,13 +482,22 @@ export function renderShortFrame({
   category,
   referenceAccent = null,
   showSafeGuides = false,
+  reframeSettings = null,
+  subtitleSettings = null,
+  transition = 'cut',
+  localSegTime = null,
 }) {
   const scale = width / 720;
   const accent = referenceAccent || template?.accent || '#E85D3F';
 
-  // Reuse mini blur buffer di fungsi statis
   if (!renderShortFrame._blur) {
     renderShortFrame._blur = makeCanvas(48, 85, false);
+  }
+  if (!renderShortFrame._sub) {
+    renderShortFrame._sub = makeCanvas(width, Math.ceil(height * 0.26), true);
+  } else if (renderShortFrame._sub.canvas.width !== width) {
+    renderShortFrame._sub.canvas.width = width;
+    renderShortFrame._sub.canvas.height = Math.ceil(height * 0.26);
   }
 
   const bg = template?.bgGradient || ['#141518', '#0c0d10'];
@@ -420,72 +507,36 @@ export function renderShortFrame({
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, width, height);
 
-  const vw = videoEl?.videoWidth || 0;
-  const vh = videoEl?.videoHeight || 0;
+  const drewVideo = drawVideoLayer({
+    ctx,
+    width,
+    height,
+    scale,
+    videoEl,
+    template,
+    segment,
+    outputTime,
+    reframeSettings,
+    blurBuf: renderShortFrame._blur,
+  });
 
-  if (vw > 0 && vh > 0 && videoEl.readyState >= 2) {
-    const srcRatio = vw / vh;
-    const dstRatio = width / height;
-    const progressInSeg = segment && segment.duration > 0
-      ? Math.max(0, Math.min(1, (outputTime % segment.duration) / segment.duration))
-      : 0;
-    const zoom = 1 + ((template?.motionZoom || 1.03) - 1) * progressInSeg;
-
-    if (template?.cropMode === 'cover-smart' || srcRatio <= 0.9) {
-      let drawW = width;
-      let drawH = height;
-      if (srcRatio > dstRatio) {
-        drawH = height * zoom;
-        drawW = drawH * srcRatio;
-      } else {
-        drawW = width * zoom;
-        drawH = drawW / srcRatio;
-      }
-      const focusX = segment?.focusX ?? 0.5;
-      const maxShiftX = Math.max(0, drawW - width);
-      const dx = -maxShiftX * Math.max(0, Math.min(1, focusX));
-      const dy = (height - drawH) * 0.5;
-      ctx.drawImage(videoEl, dx, dy, drawW, drawH);
-    } else if (template?.cropMode === 'contain-matte') {
-      const pad = 28 * scale;
-      const maxW = width - pad * 2;
-      const maxH = height * 0.56;
-      let dw = maxW;
-      let dh = dw / srcRatio;
-      if (dh > maxH) {
-        dh = maxH;
-        dw = dh * srcRatio;
-      }
-      const dx = (width - dw) / 2;
-      const dy = height * 0.22 + (maxH - dh) / 2;
-
-      ctx.fillStyle = 'rgba(0,0,0,0.45)';
-      roundRect(ctx, dx - 6 * scale, dy - 6 * scale, dw + 12 * scale, dh + 12 * scale, 10 * scale);
-      ctx.fill();
-      ctx.strokeStyle = 'rgba(244,242,237,0.18)';
-      ctx.lineWidth = 2 * scale;
-      ctx.stroke();
-      ctx.drawImage(videoEl, dx, dy, dw, dh);
-    } else {
-      const b = renderShortFrame._blur;
-      const miniW = b.canvas.height * srcRatio;
-      b.ctx.drawImage(videoEl, (b.canvas.width - miniW) / 2, 0, miniW, b.canvas.height);
-      ctx.save();
-      ctx.globalAlpha = 0.36;
-      ctx.imageSmoothingEnabled = true;
-      ctx.drawImage(b.canvas, 0, 0, width, height);
-      ctx.restore();
-
-      const fitW = width * (zoom > 1.01 ? Math.min(1.03, zoom) : 1);
-      const fitH = fitW / srcRatio;
-      const dy = height * 0.44 - fitH / 2;
-      ctx.drawImage(videoEl, (width - fitW) / 2, dy, fitW, fitH);
-    }
-
+  if (drewVideo) {
     const tint = getTemplateTint(template);
     if (tint) {
       ctx.fillStyle = tint;
       ctx.fillRect(0, 0, width, height);
+    }
+    if (transition === 'fade' && segment && localSegTime !== null) {
+      const fadeDur = 0.25;
+      let fadeAlpha = 0;
+      if (localSegTime < fadeDur) fadeAlpha = Math.max(fadeAlpha, 1 - localSegTime / fadeDur);
+      if (segment.duration - localSegTime < fadeDur) {
+        fadeAlpha = Math.max(fadeAlpha, 1 - (segment.duration - localSegTime) / fadeDur);
+      }
+      if (fadeAlpha > 0.01) {
+        ctx.fillStyle = `rgba(10, 11, 14, ${(fadeAlpha * 0.72).toFixed(2)})`;
+        ctx.fillRect(0, 0, width, height);
+      }
     }
   } else {
     ctx.fillStyle = 'rgba(255,255,255,0.08)';
@@ -531,7 +582,8 @@ export function renderShortFrame({
     });
   }
 
-  if (outputTime < 4.5 && hookText) {
+  const showHook = Boolean(outputTime < 4.5 && hookText);
+  if (showHook) {
     const fadeIn = Math.min(1, outputTime / 0.35);
     const fadeOut = outputTime > 3.9 ? Math.max(0, (4.5 - outputTime) / 0.6) : 1;
     const alpha = Math.min(fadeIn, fadeOut);
@@ -570,47 +622,24 @@ export function renderShortFrame({
   if (activeCue && activeCue.text && outputTime >= 0) {
     const cueDur = Math.max(0.4, activeCue.end - activeCue.start);
     const cueProg = Math.max(0, Math.min(1, (outputTime - activeCue.start) / cueDur));
-    const words = activeCue.text.split(/\s+/).filter(Boolean);
-    const activeWordIdx = Math.min(words.length - 1, Math.floor(cueProg * words.length));
+    const wordCount = activeCue.text.split(/\s+/).filter(Boolean).length;
+    const activeWordIdx = Math.min(Math.max(0, wordCount - 1), Math.floor(cueProg * wordCount));
 
-    const fontSize = Math.round(31 * scale);
-    ctx.font = `700 ${fontSize}px "Inter", sans-serif`;
-    const maxSubW = width - 112 * scale;
-    const lines = wrapText(ctx, activeCue.text, maxSubW).slice(0, 3);
-    const lineH = fontSize * 1.32;
-    const totalH = lines.length * lineH + 26 * scale;
-    const boxY = template?.captionPosition === 'mid-lower' ? height * 0.72 : height * 0.76;
-    const safeBoxY = outputTime < 4.5 && hookText
-      ? Math.min(height - totalH - 108 * scale, height * 0.80)
-      : Math.min(height - totalH - 108 * scale, boxY);
-
-    let maxLineW = 0;
-    for (const l of lines) maxLineW = Math.max(maxLineW, ctx.measureText(l).width);
-    const boxW = Math.min(width - 68 * scale, maxLineW + 44 * scale);
-    const boxX = (width - boxW) / 2;
-
-    ctx.fillStyle = template?.subtitleBg || 'rgba(12, 13, 17, 0.82)';
-    roundRect(ctx, boxX, safeBoxY, boxW, totalH, 12 * scale);
-    ctx.fill();
-
-    ctx.textBaseline = 'top';
-    let globalWordCursor = 0;
-    lines.forEach((line, lineIdx) => {
-      const lw = ctx.measureText(line).width;
-      let cursorX = (width - lw) / 2;
-      const ly = safeBoxY + 13 * scale + lineIdx * lineH;
-      const lineWords = line.split(' ');
-      lineWords.forEach((w, wi) => {
-        const isCurrent = globalWordCursor === activeWordIdx;
-        ctx.fillStyle = isCurrent
-          ? template?.subtitleActive || accent
-          : template?.textColor || '#FFFFFF';
-        ctx.textAlign = 'left';
-        ctx.fillText(w, cursorX, ly);
-        cursorX += ctx.measureText(w + (wi < lineWords.length - 1 ? ' ' : '')).width;
-        globalWordCursor++;
-      });
+    const sb = renderShortFrame._sub;
+    sb.ctx.clearRect(0, 0, sb.canvas.width, sb.canvas.height);
+    drawSubtitleBox({
+      ctx: sb.ctx,
+      width,
+      subCanvasH: sb.canvas.height,
+      cue: activeCue,
+      activeWordIdx,
+      template,
+      accent,
+      scale,
+      subtitleSettings,
     });
+    const subBottomY = getSubtitleBottomY(height, scale, template, subtitleSettings, showHook);
+    ctx.drawImage(sb.canvas, 0, Math.round(subBottomY - sb.canvas.height));
   }
 
   const overallProg = totalDuration > 0 ? Math.max(0, Math.min(1, outputTime / totalDuration)) : 0;

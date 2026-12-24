@@ -15,14 +15,20 @@ import {
   ArrowRight,
   Film,
   Subtitles,
+  Undo2,
+  Redo2,
+  ScanFace,
+  Info,
 } from 'lucide-react';
 import { renderShortFrame } from '../engine/canvasRenderer';
 import { mapOutputTimeToSource } from '../engine/contentEngine';
 import { formatTimePrecise } from '../engine/deviceCheck';
 import { EDITING_TEMPLATES, getTemplateById } from '../engine/templates';
+import { detectFaceOnVideo, isFaceDetectorSupported } from '../engine/smartReframe';
 
 export default function PreviewView({
   sourceUrl,
+  sourceMeta,
   analysis,
   segments,
   onUpdateSegments,
@@ -43,6 +49,18 @@ export default function PreviewView({
   onChangeSourceVolume,
   voiceoverVolume,
   onChangeVoiceoverVolume,
+  reframeSettings,
+  onChangeReframe,
+  subtitleSettings,
+  onChangeSubtitleSettings,
+  transition,
+  onChangeTransition,
+  previewSpeed,
+  onChangePreviewSpeed,
+  canUndo,
+  canRedo,
+  onUndo,
+  onRedo,
   isApproved,
   onToggleApprove,
   copyrightConfirmed,
@@ -62,6 +80,8 @@ export default function PreviewView({
   const [recordingVo, setRecordingVo] = useState(false);
   const [voError, setVoError] = useState(null);
   const [speakingTts, setSpeakingTts] = useState(false);
+  const [faceStatus, setFaceStatus] = useState(null);
+  const [scanningFace, setScanningFace] = useState(false);
 
   const includedSegments = segments.filter((s) => s.included);
   const totalDuration = includedSegments.reduce((a, s) => a + s.duration, 0);
@@ -69,8 +89,8 @@ export default function PreviewView({
   const refAccent = analysis?.templateRecs?.primary?.template?.id === selectedTemplateId
     ? analysis?.templateRecs?.primary?.appliedRefAccent
     : null;
+  const maxSrcDur = sourceMeta?.duration || analysis?.meta?.duration || 300;
 
-  // Draw one frame at currentTime
   const drawAt = (outTime) => {
     const canvas = canvasRef.current;
     const video = videoRef.current;
@@ -93,6 +113,10 @@ export default function PreviewView({
       category,
       referenceAccent: refAccent,
       showSafeGuides: showGuides,
+      reframeSettings,
+      subtitleSettings,
+      transition,
+      localSegTime: mapped.localTime,
     });
   };
 
@@ -126,19 +150,21 @@ export default function PreviewView({
 
     const mapped0 = mapOutputTimeToSource(localOut, segments);
     video.currentTime = mapped0.sourceTime;
+    video.playbackRate = previewSpeed || 1;
     video.volume = Math.max(0, Math.min(1, voiceoverBlob ? sourceVolume * 0.3 : sourceVolume));
     video.play().catch(() => {});
 
     const voEl = voAudioRef.current;
     if (voEl && voiceoverUrl) {
       voEl.currentTime = localOut;
+      voEl.playbackRate = previewSpeed || 1;
       voEl.volume = Math.max(0, Math.min(1, voiceoverVolume));
       voEl.play().catch(() => {});
     }
 
     const tick = () => {
       const now = performance.now();
-      const dt = Math.min(0.1, (now - lastWall) / 1000);
+      const dt = Math.min(0.1, (now - lastWall) / 1000) * (previewSpeed || 1);
       lastWall = now;
       localOut += dt;
 
@@ -152,7 +178,7 @@ export default function PreviewView({
       }
 
       const mapped = mapOutputTimeToSource(localOut, segments);
-      if (Math.abs(video.currentTime - mapped.sourceTime) > 0.38) {
+      if (Math.abs(video.currentTime - mapped.sourceTime) > 0.42) {
         video.currentTime = mapped.sourceTime;
       }
       setCurrentTime(localOut);
@@ -166,7 +192,15 @@ export default function PreviewView({
       video.pause();
       if (voEl) voEl.pause();
     };
-  }, [playing, selectedTemplateId, showGuides, totalDuration]);
+  }, [playing, selectedTemplateId, showGuides, totalDuration, previewSpeed]);
+
+  // Redraw instan saat kontrol edit (Reframe, Subtitle Style, Transisi, Hook, Undo/Redo) diubah dalam kondisi jeda
+  useEffect(() => {
+    if (!playing) {
+      drawAt(currentTime);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reframeSettings, subtitleSettings, transition, hookText, subtitleCues, segments, selectedTemplateId, showGuides, currentTime, playing]);
 
   useEffect(() => {
     return () => {
@@ -192,14 +226,29 @@ export default function PreviewView({
     setPlaying(false);
     setCurrentTime(val);
     const mapped = mapOutputTimeToSource(val, segments);
-    if (videoRef.current) {
-      videoRef.current.currentTime = mapped.sourceTime;
-    }
+    if (videoRef.current) videoRef.current.currentTime = mapped.sourceTime;
     drawAt(val);
   };
 
   const toggleSeg = (id) => {
     onUpdateSegments(segments.map((s) => (s.id === id ? { ...s, included: !s.included } : s)));
+  };
+
+  const trimSeg = (id, field, rawVal) => {
+    const val = Math.max(0, Math.min(maxSrcDur, Number(rawVal) || 0));
+    onUpdateSegments(
+      segments.map((s) => {
+        if (s.id !== id) return s;
+        const nextStart = field === 'start' ? Math.min(val, s.end - 1) : s.start;
+        const nextEnd = field === 'end' ? Math.max(val, s.start + 1) : s.end;
+        return {
+          ...s,
+          start: Number(Math.max(0, nextStart).toFixed(1)),
+          end: Number(Math.min(maxSrcDur, nextEnd).toFixed(1)),
+          duration: Number(Math.max(1, nextEnd - nextStart).toFixed(1)),
+        };
+      })
+    );
   };
 
   const moveSeg = (idx, dir) => {
@@ -208,6 +257,31 @@ export default function PreviewView({
     const copy = [...segments];
     [copy[idx], copy[target]] = [copy[target], copy[idx]];
     onUpdateSegments(copy);
+  };
+
+  const handleDetectFace = async () => {
+    setScanningFace(true);
+    try {
+      const res = await detectFaceOnVideo(videoRef.current);
+      setFaceStatus(res);
+      if (res.detected) {
+        onChangeReframe({
+          ...reframeSettings,
+          mode: 'cover',
+          manualActive: true,
+          cropX: res.centerX,
+          cropY: res.centerY,
+          faceStatus: res,
+        });
+      } else {
+        onChangeReframe({
+          ...reframeSettings,
+          faceStatus: res,
+        });
+      }
+    } finally {
+      setScanningFace(false);
+    }
   };
 
   const updateCue = (id, patch) => {
@@ -289,10 +363,9 @@ export default function PreviewView({
     <>
       <div className="view-header">
         <h1>Preview & Timeline</h1>
-        <p>Tampilan kanvas 9:16 ini identik dengan hasil render MP4. Periksa alur, subtitle, dan setujui sebelum ekspor.</p>
+        <p>Tampilan kanvas 9:16 identik dengan hasil MP4. Atur crop, subtitle, trim, transisi, dan Undo/Redo.</p>
       </div>
 
-      {/* Hidden source media driven by renderer */}
       <video ref={videoRef} src={sourceUrl} playsInline preload="auto" style={{ display: 'none' }} />
       {voiceoverUrl && <audio ref={voAudioRef} src={voiceoverUrl} preload="auto" style={{ display: 'none' }} />}
 
@@ -307,7 +380,7 @@ export default function PreviewView({
             <button
               id="btn-preview-play"
               className="btn btn-primary btn-sm"
-              style={{ minWidth: 96 }}
+              style={{ minWidth: 92 }}
               onClick={() => setPlaying((p) => !p)}
               disabled={totalDuration <= 0.5}
             >
@@ -329,15 +402,41 @@ export default function PreviewView({
           </div>
 
           <div className="row-between">
-            <span className="xs mono muted">Total: {totalDuration.toFixed(1)}s · 9:16 · {template.name}</span>
-            <button
-              type="button"
-              className={`chip ${showGuides ? 'active' : ''}`}
-              style={{ padding: '4px 8px', fontSize: 11, whiteSpace: 'nowrap', flexShrink: 0 }}
-              onClick={() => setShowGuides((g) => !g)}
-            >
-              <Eye size={11} style={{ verticalAlign: -1, marginRight: 4 }} /> Zona Aman
-            </button>
+            <span className="xs mono muted">Total: {totalDuration.toFixed(1)}s · 9:16 · {previewSpeed}×</span>
+            <div style={{ display: 'flex', gap: 5 }}>
+              <button
+                id="btn-undo"
+                type="button"
+                className="btn btn-sm"
+                style={{ minHeight: 28, padding: '4px 8px' }}
+                disabled={!canUndo}
+                onClick={onUndo}
+                title="Batalkan perubahan terakhir"
+                aria-label="Undo"
+              >
+                <Undo2 size={13} />
+              </button>
+              <button
+                id="btn-redo"
+                type="button"
+                className="btn btn-sm"
+                style={{ minHeight: 28, padding: '4px 8px' }}
+                disabled={!canRedo}
+                onClick={onRedo}
+                title="Ulangi perubahan"
+                aria-label="Redo"
+              >
+                <Redo2 size={13} />
+              </button>
+              <button
+                type="button"
+                className={`chip ${showGuides ? 'active' : ''}`}
+                style={{ padding: '4px 8px', fontSize: 11, whiteSpace: 'nowrap', flexShrink: 0 }}
+                onClick={() => setShowGuides((g) => !g)}
+              >
+                <Eye size={11} style={{ verticalAlign: -1, marginRight: 4 }} /> Zona Aman
+              </button>
+            </div>
           </div>
         </div>
       </section>
@@ -365,7 +464,7 @@ export default function PreviewView({
         </div>
       </section>
 
-      {/* Editor Tabs: Timeline / Subtitle / Narasi */}
+      {/* Editor Tabs */}
       <section className="panel">
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6 }} role="tablist">
           <button type="button" className={`btn btn-sm ${subTab === 'timeline' ? 'btn-primary' : ''}`} style={{ padding: '7px 6px', fontSize: 11.5, whiteSpace: 'nowrap' }} onClick={() => setSubTab('timeline')}>
@@ -381,12 +480,105 @@ export default function PreviewView({
 
         {subTab === 'timeline' && (
           <div className="timeline-list">
+            {/* Smart Reframe 9:16 Controls */}
+            <div className="segment-row" style={{ gap: 8 }}>
+              <div className="row-between">
+                <span className="segment-title"><ScanFace size={14} color="var(--accent)" /> Smart Reframe 9:16</span>
+                <button
+                  id="btn-detect-face"
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ minHeight: 28, padding: '4px 8px', fontSize: 11, whiteSpace: 'nowrap' }}
+                  disabled={scanningFace}
+                  onClick={handleDetectFace}
+                >
+                  {scanningFace ? 'Memindai...' : 'Deteksi Wajah'}
+                </button>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 5 }}>
+                {[
+                  { id: 'template', label: 'Template' },
+                  { id: 'cover', label: 'Cover 9:16' },
+                  { id: 'fit-blur', label: 'Fit Blur' },
+                ].map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    className={`chip ${reframeSettings.mode === m.id ? 'active' : ''}`}
+                    style={{ textAlign: 'center', fontSize: 11, padding: '5px 4px' }}
+                    onClick={() => onChangeReframe({ ...reframeSettings, mode: m.id })}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <label className="xs muted mono" style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                  Posisi X ({Math.round(reframeSettings.cropX * 100)}%)
+                  <input
+                    id="range-crop-x"
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.02}
+                    value={reframeSettings.cropX}
+                    onChange={(e) => onChangeReframe({ ...reframeSettings, manualActive: true, cropX: Number(e.target.value) })}
+                    style={{ accentColor: 'var(--accent)' }}
+                  />
+                </label>
+                <label className="xs muted mono" style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                  Zoom ({reframeSettings.zoom.toFixed(2)}×)
+                  <input
+                    id="range-crop-zoom"
+                    type="range"
+                    min={1}
+                    max={1.5}
+                    step={0.05}
+                    value={reframeSettings.zoom}
+                    onChange={(e) => onChangeReframe({ ...reframeSettings, manualActive: true, zoom: Number(e.target.value) })}
+                    style={{ accentColor: 'var(--accent)' }}
+                  />
+                </label>
+              </div>
+              {faceStatus ? (
+                <div className="xs sec" style={{ display: 'flex', gap: 6, alignItems: 'flex-start' }}>
+                  <Info size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <span>{faceStatus.note}</span>
+                </div>
+              ) : (
+                <div className="xs muted">
+                  Status FaceDetector browser: <strong>{isFaceDetectorSupported() ? 'Tersedia (ketuk Deteksi Wajah)' : 'Tidak tersedia — gunakan slider manual atau Fit Blur'}</strong>.
+                </div>
+              )}
+            </div>
+
+            {/* Transisi & Kecepatan Preview */}
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+              <div className="field">
+                <span className="xs muted mono">Transisi Klip</span>
+                <select className="select" style={{ padding: '7px 8px', fontSize: 12 }} value={transition} onChange={(e) => onChangeTransition(e.target.value)}>
+                  <option value="cut">Cut Langsung</option>
+                  <option value="fade">Fade Halus</option>
+                </select>
+              </div>
+              <div className="field">
+                <span className="xs muted mono">Kecepatan Preview</span>
+                <select className="select" style={{ padding: '7px 8px', fontSize: 12 }} value={previewSpeed} onChange={(e) => onChangePreviewSpeed(Number(e.target.value))}>
+                  <option value={0.75}>0.75× Lambat</option>
+                  <option value={1}>1× Normal</option>
+                  <option value={1.25}>1.25× Cepat</option>
+                  <option value={1.5}>1.5× Ringkas</option>
+                </select>
+              </div>
+            </div>
+
             {totalDuration < 60 && (
               <div className="notice warn">
                 <AlertTriangle size={15} />
                 <div>Durasi terpilih saat ini <strong>{totalDuration.toFixed(1)} dtk</strong> (&lt; 60 dtk). Aktifkan segmen tambahan atau gunakan video sumber lebih panjang.</div>
               </div>
             )}
+
             {segments.map((seg, idx) => (
               <div key={seg.id} className={`segment-row ${seg.included ? '' : 'excluded'}`}>
                 <div className="segment-top">
@@ -397,7 +589,7 @@ export default function PreviewView({
                       onChange={() => toggleSeg(seg.id)}
                       style={{ accentColor: 'var(--accent)', width: 15, height: 15 }}
                     />
-                    <span>{seg.label}</span>
+                    <span>{seg.role || seg.label}</span>
                   </label>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                     <span className="status-chip">{seg.score}</span>
@@ -405,10 +597,18 @@ export default function PreviewView({
                     <button type="button" className="btn btn-ghost btn-sm" style={{ padding: 4 }} onClick={() => moveSeg(idx, 1)} disabled={idx === segments.length - 1} aria-label="Geser turun"><ArrowDown size={13} /></button>
                   </div>
                 </div>
-                <div className="row-between">
-                  <span className="segment-meta">{formatTimePrecise(seg.start)} – {formatTimePrecise(seg.end)} ({seg.duration.toFixed(1)}s)</span>
-                  <span className="xs muted">{seg.reason}</span>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr auto', gap: 6, alignItems: 'center' }}>
+                  <label className="xs muted mono" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                    Mulai
+                    <input className="input mono" type="number" step="0.5" min={0} max={maxSrcDur} value={seg.start} onChange={(e) => trimSeg(seg.id, 'start', e.target.value)} style={{ padding: '4px 6px', fontSize: 11 }} />
+                  </label>
+                  <label className="xs muted mono" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                    Akhir
+                    <input className="input mono" type="number" step="0.5" min={1} max={maxSrcDur} value={seg.end} onChange={(e) => trimSeg(seg.id, 'end', e.target.value)} style={{ padding: '4px 6px', fontSize: 11 }} />
+                  </label>
+                  <span className="xs mono sec">{seg.duration.toFixed(1)}s</span>
                 </div>
+                <div className="xs muted">{seg.roleReason || seg.reason}</div>
               </div>
             ))}
           </div>
@@ -416,6 +616,54 @@ export default function PreviewView({
 
         {subTab === 'subtitle' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {/* Smart Subtitle Styling */}
+            <div className="segment-row" style={{ gap: 8 }}>
+              <span className="xs sec" style={{ fontWeight: 600 }}>Gaya Smart Subtitle</span>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 6 }}>
+                <label className="xs muted mono" style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                  Font
+                  <select className="select" style={{ padding: '6px 8px', fontSize: 12 }} value={subtitleSettings.fontFamily} onChange={(e) => onChangeSubtitleSettings({ ...subtitleSettings, fontFamily: e.target.value })}>
+                    <option value="body">Inter (Bersih)</option>
+                    <option value="display">Space Grotesk</option>
+                    <option value="mono">JetBrains Mono</option>
+                  </select>
+                </label>
+                <label className="xs muted mono" style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                  Ukuran
+                  <select className="select" style={{ padding: '6px 8px', fontSize: 12 }} value={subtitleSettings.fontSize} onChange={(e) => onChangeSubtitleSettings({ ...subtitleSettings, fontSize: e.target.value })}>
+                    <option value="sm">Kecil</option>
+                    <option value="md">Sedang</option>
+                    <option value="lg">Besar</option>
+                  </select>
+                </label>
+                <label className="xs muted mono" style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                  Posisi
+                  <select className="select" style={{ padding: '6px 8px', fontSize: 12 }} value={subtitleSettings.position} onChange={(e) => onChangeSubtitleSettings({ ...subtitleSettings, position: e.target.value })}>
+                    <option value="bottom">Bawah</option>
+                    <option value="center">Tengah</option>
+                    <option value="top">Atas</option>
+                  </select>
+                </label>
+                <label className="xs muted mono" style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                  Gaya Kotak
+                  <select className="select" style={{ padding: '6px 8px', fontSize: 12 }} value={subtitleSettings.style} onChange={(e) => onChangeSubtitleSettings({ ...subtitleSettings, style: e.target.value })}>
+                    <option value="box">Kotak Gelap</option>
+                    <option value="accent">Garis Aksen</option>
+                    <option value="outline">Outline Tegas</option>
+                  </select>
+                </label>
+              </div>
+              <label className="xs sec" style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={subtitleSettings.emphasizeKeywords}
+                  onChange={(e) => onChangeSubtitleSettings({ ...subtitleSettings, emphasizeKeywords: e.target.checked })}
+                  style={{ accentColor: 'var(--accent)', width: 15, height: 15 }}
+                />
+                Sorot otomatis kata kunci &amp; angka penting
+              </label>
+            </div>
+
             <div className="field">
               <label className="field-label" htmlFor="edit-hook-text">Teks Kartu Hook (0–4.5 dtk)</label>
               <input
@@ -538,7 +786,7 @@ export default function PreviewView({
         )}
       </section>
 
-      {/* Persetujuan Pengguna Sebelum Ekspor */}
+      {/* Persetujuan Sebelum Ekspor */}
       <section className="panel">
         <div className="panel-header">
           <h2 className="panel-title">Persetujuan Sebelum Ekspor</h2>

@@ -8,16 +8,21 @@ import {
   Sparkles,
   ArrowRight,
   Info,
+  Layers,
+  Fingerprint,
 } from 'lucide-react';
 import { formatTime } from '../engine/deviceCheck';
 
 export default function AnalysisView({
   pipelineSteps,
   analysis,
+  selectedCandidateId,
+  onSelectCandidate,
   selectedTemplateId,
   onSelectTemplate,
   selectedHookId,
   onSelectHook,
+  originalityReport,
   onGoPreview,
   onGoStudio,
 }) {
@@ -36,7 +41,6 @@ export default function AnalysisView({
     ctx.fillStyle = '#13151a';
     ctx.fillRect(0, 0, w, h);
 
-    // Highlight selected segments
     for (const seg of analysis.segments || []) {
       if (!seg.included) continue;
       const sx = (seg.start / dur) * w;
@@ -45,7 +49,6 @@ export default function AnalysisView({
       ctx.fillRect(sx, 0, sw, h);
     }
 
-    // Draw RMS bars
     const norm = Math.max(0.05, peakRms || 0.1);
     const barW = Math.max(1.5, w / Math.max(1, rms.length));
     rms.forEach((v, i) => {
@@ -75,14 +78,13 @@ export default function AnalysisView({
     <>
       <div className="view-header">
         <h1>Analisis & Rekomendasi</h1>
-        <p>Hasil pemrosesan nyata dari mesin lokal (CV piksel + DSP audio + audit editorial) tanpa API cloud berbayar.</p>
+        <p>Smart Content Analyzer, penilaian 4 dimensi, kandidat klip, originalitas, dan 2 rekomendasi template.</p>
       </div>
 
-      {/* Pengungkapan Jujur Mesin Lokal */}
       <div className="notice">
         <Info size={16} />
         <div>
-          <strong>Transparansi AI Lokal:</strong> Deteksi momen, warna, potongan adegan, dan ritme audio berjalan nyata di perangkat Anda (Rp0). Pembuatan transkrip otomatis berbasis cloud tidak dipakai; gunakan impor SRT/VTT atau dikte browser untuk subtitle ucapan presisi.
+          <strong>Transparansi AI Lokal:</strong> Seluruh analisis berjalan di perangkat Anda (Rp0, tanpa cloud API berbayar). Skor kandidat adalah estimasi internal, bukan prediksi pasti performa YouTube.
         </div>
       </div>
 
@@ -144,6 +146,65 @@ export default function AnalysisView({
             </div>
           )}
 
+          {/* Multiple Clip Candidates + 4-Part Clip Scoring (Adaptasi NalarKa) */}
+          {analysis.clipCandidates && analysis.clipCandidates.length > 0 && (
+            <section className="panel" id="panel-candidates">
+              <div className="panel-header">
+                <h2 className="panel-title"><Layers size={16} /> Kandidat Klip Terbaik</h2>
+                <span className="panel-kicker">{analysis.clipCandidates.length} Pilihan</span>
+              </div>
+              <p className="xs muted">
+                Pilih kandidat sebelum masuk editor. Nilai merupakan estimasi internal (bukan jaminan viral).
+              </p>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                {analysis.clipCandidates.map((cand, idx) => {
+                  const active = selectedCandidateId === cand.id;
+                  return (
+                    <button
+                      key={cand.id}
+                      id={`cand-card-${idx + 1}`}
+                      type="button"
+                      className={`template-card ${active ? 'selected' : ''}`}
+                      style={{ flexDirection: 'column', gap: 8 }}
+                      onClick={() => onSelectCandidate(cand.id)}
+                    >
+                      <div className="row-between" style={{ width: '100%' }}>
+                        <span className="mono xs" style={{ color: active ? 'var(--accent)' : 'var(--text-secondary)', fontWeight: 600 }}>
+                          #{idx + 1} · {formatTime(cand.start)} – {formatTime(cand.end)} ({cand.duration} dtk)
+                        </span>
+                        <span className={`status-chip ${cand.scores.total >= 80 ? 'ok' : ''}`}>
+                          Total {cand.scores.total}
+                        </span>
+                      </div>
+                      <div className="template-name" style={{ fontSize: 14 }}>{cand.title}</div>
+                      <div className="xs sec"><strong>Hook:</strong> {cand.hook}</div>
+                      <div className="xs muted">{cand.summary}</div>
+                      <div className="xs sec">{cand.reason}</div>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 5, width: '100%' }}>
+                        <div className="meta-cell" style={{ padding: '5px 6px' }}>
+                          <span className="meta-label" style={{ fontSize: 9 }}>Hook</span>
+                          <span className="meta-val" style={{ fontSize: 11.5 }}>{cand.scores.hook}</span>
+                        </div>
+                        <div className="meta-cell" style={{ padding: '5px 6px' }}>
+                          <span className="meta-label" style={{ fontSize: 9 }}>Konten</span>
+                          <span className="meta-val" style={{ fontSize: 11.5 }}>{cand.scores.contentValue}</span>
+                        </div>
+                        <div className="meta-cell" style={{ padding: '5px 6px' }}>
+                          <span className="meta-label" style={{ fontSize: 9 }}>Konteks</span>
+                          <span className="meta-val" style={{ fontSize: 11.5 }}>{cand.scores.context}</span>
+                        </div>
+                        <div className="meta-cell" style={{ padding: '5px 6px' }}>
+                          <span className="meta-label" style={{ fontSize: 9 }}>Engage</span>
+                          <span className="meta-val" style={{ fontSize: 11.5 }}>{cand.scores.engagement}</span>
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
           {/* Audio Waveform & Metrik Visual */}
           <section className="panel">
             <div className="panel-header">
@@ -186,7 +247,7 @@ export default function AnalysisView({
               <span className="panel-kicker">2 Pilihan</span>
             </div>
             <p className="xs sec">
-              Dipilih berdasarkan warna, kontras, ritme potongan, kategori{analysis.templateRecs.referenceSummary ? `, dan ${analysis.templateRecs.referenceSummary.count} video referensi Anda` : ''}.
+              Dipilih berdasarkan warna, kontras, ritme potongan, kategori otomatis{analysis.templateRecs.referenceSummary ? `, dan ${analysis.templateRecs.referenceSummary.count} video referensi Anda` : ''}.
             </p>
             <div className="template-grid">
               {[analysis.templateRecs.primary, analysis.templateRecs.alternative].map((rec, idx) => {
@@ -276,6 +337,40 @@ export default function AnalysisView({
               ))}
             </div>
           </section>
+
+          {/* Originalitas Konten & Kemiripan Proyek Sebelumnya */}
+          {originalityReport && (
+            <section className="panel" id="panel-originality">
+              <div className="panel-header">
+                <h2 className="panel-title"><Fingerprint size={16} /> Originalitas Konten</h2>
+                <span className={`status-chip ${originalityReport.warnings.length === 0 ? 'ok' : 'warn'}`}>
+                  Skor {originalityReport.score}/100
+                </span>
+              </div>
+              {originalityReport.valueSignals.length > 0 && (
+                <div className="xs sec">
+                  Sinyal nilai tambah: <strong>{originalityReport.valueSignals.join(', ')}</strong>.
+                </div>
+              )}
+              {originalityReport.warnings.length > 0 ? (
+                originalityReport.warnings.map((w, i) => (
+                  <div key={i} className="audit-item warn">
+                    <AlertTriangle size={15} />
+                    <div>{w}</div>
+                  </div>
+                ))
+              ) : (
+                <div className="audit-item pass">
+                  <CheckCircle2 size={15} />
+                  <div>Tidak terdeteksi kemiripan tinggi dengan proyek sebelumnya (maks {originalityReport.maxSimilarityPct}%).</div>
+                </div>
+              )}
+              {originalityReport.recommendations.map((r, i) => (
+                <div key={i} className="xs sec">• {r}</div>
+              ))}
+              <div className="xs muted">{originalityReport.disclaimer}</div>
+            </section>
+          )}
 
           {/* Audit Integritas Konten */}
           <section className="panel">

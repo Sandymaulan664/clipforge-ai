@@ -1,4 +1,4 @@
-const CACHE_NAME = 'clipforge-ai-v3';
+const CACHE_NAME = 'clipforge-ai-v4';
 const APP_SHELL = [
   './',
   './index.html',
