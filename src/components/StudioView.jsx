@@ -13,9 +13,9 @@ import {
   Loader2,
   Trash2,
 } from 'lucide-react';
-import { CONTENT_CATEGORIES } from '../engine/contentEngine';
 import { formatBytes, formatTime } from '../engine/deviceCheck';
 import { generateSyntheticSampleVideo } from '../engine/sampleGenerator';
+import YouTubePanel from './YouTubePanel';
 
 export default function StudioView({
   sourceFile,
@@ -24,10 +24,12 @@ export default function StudioView({
   sourceError,
   onSelectSourceFile,
   onClearSource,
-  preferences,
-  onChangePreferences,
+  targetDuration,
+  onChangeTargetDuration,
   transcriptRaw,
   onChangeTranscript,
+  ytContext,
+  onChangeYtContext,
   references,
   onAddReference,
   onRemoveReference,
@@ -74,7 +76,7 @@ export default function StudioView({
     }
     setDictateError(null);
     const rec = new SR();
-    rec.lang = preferences.language === 'en' ? 'en-US' : 'id-ID';
+    rec.lang = 'id-ID';
     rec.continuous = true;
     rec.interimResults = false;
     rec.onresult = (ev) => {
@@ -113,12 +115,6 @@ export default function StudioView({
       });
       await onSelectSourceFile(res.file);
       onChangeTranscript(res.transcript);
-      onChangePreferences({
-        ...preferences,
-        topic: res.topic,
-        category: 'Sains dan teknologi',
-        originalAngle: 'Menghubungkan konsep hamburan Rayleigh dengan pengalaman sehari-hari saat melihat langit siang dan senja.',
-      });
     } catch (err) {
       setDictateError(`Gagal membuat video uji: ${err.message}`);
     } finally {
@@ -130,10 +126,10 @@ export default function StudioView({
     <>
       <div className="view-header">
         <h1>Mode Otomatis</h1>
-        <p>Masukkan video & preferensi konten. Seluruh analisis, konsep, subtitle, timeline, hingga MP4 diproses langsung di HP tanpa API berbayar.</p>
+        <p>Masukkan video lokal atau tinjau tautan YouTube. Topik, kategori, momen terbaik, hook, subtitle, timeline, hingga MP4 diproses otomatis di HP.</p>
       </div>
 
-      {/* Tahap 1: Import Video Sumber */}
+      {/* Tahap 1: Import Video Sumber Lokal */}
       <section className="panel" aria-labelledby="panel-import-title">
         <div className="panel-header">
           <h2 id="panel-import-title" className="panel-title">
@@ -262,75 +258,16 @@ export default function StudioView({
         )}
       </section>
 
-      {/* Preferensi Konten */}
-      <section className="panel" aria-labelledby="panel-pref-title">
-        <div className="panel-header">
-          <h2 id="panel-pref-title" className="panel-title">Preferensi Konten</h2>
-          <span className="panel-kicker">Nilai Tambah</span>
-        </div>
+      {/* Panel Baru: YouTube Link (resmi, tanpa pengunduhan) */}
+      <YouTubePanel
+        transcriptRaw={transcriptRaw}
+        targetDuration={targetDuration}
+        ytContext={ytContext}
+        onChangeYtContext={onChangeYtContext}
+        onRequestLocalFile={() => fileInputRef.current?.click()}
+      />
 
-        <div className="field">
-          <span className="field-label">Kategori Prioritas</span>
-          <div className="chip-grid" role="group" aria-label="Pilih kategori konten">
-            {CONTENT_CATEGORIES.map((cat) => (
-              <button
-                key={cat}
-                type="button"
-                className={`chip ${preferences.category === cat ? 'active' : ''}`}
-                onClick={() => onChangePreferences({ ...preferences, category: cat })}
-              >
-                {cat}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="field">
-          <label className="field-label" htmlFor="input-topic">Topik Utama Video</label>
-          <input
-            id="input-topic"
-            className="input"
-            type="text"
-            placeholder="Contoh: Cara kerja satelit GPS mengorbit bumi"
-            value={preferences.topic}
-            onChange={(e) => onChangePreferences({ ...preferences, topic: e.target.value })}
-          />
-        </div>
-
-        <div className="field">
-          <label className="field-label" htmlFor="input-angle">Sudut Penyampaian Orisinal (Opsional)</label>
-          <textarea
-            id="input-angle"
-            className="textarea"
-            style={{ minHeight: 62 }}
-            placeholder="Apa nilai tambah atau sudut pandang berbeda yang ingin disampaikan?"
-            value={preferences.originalAngle}
-            onChange={(e) => onChangePreferences({ ...preferences, originalAngle: e.target.value })}
-          />
-        </div>
-
-        <div className="field">
-          <div className="field-label">
-            <label htmlFor="input-target-duration">Target Durasi Output (9:16)</label>
-            <span className="mono" style={{ color: 'var(--text-primary)' }}>{preferences.targetDuration} detik</span>
-          </div>
-          <div className="range-wrap">
-            <span className="xs mono muted">60s</span>
-            <input
-              id="input-target-duration"
-              type="range"
-              min={60}
-              max={180}
-              step={5}
-              value={preferences.targetDuration}
-              onChange={(e) => onChangePreferences({ ...preferences, targetDuration: Number(e.target.value) })}
-            />
-            <span className="xs mono muted">180s</span>
-          </div>
-        </div>
-      </section>
-
-      {/* Transkrip / Subtitle Sumber (Jujur: tanpa klaim cloud Whisper) */}
+      {/* Transkrip / Subtitle Sumber (dipertahankan!) */}
       <section className="panel" aria-labelledby="panel-transcript-title">
         <div className="panel-header">
           <h2 id="panel-transcript-title" className="panel-title">
@@ -339,7 +276,7 @@ export default function StudioView({
           <span className="panel-kicker">Opsional</span>
         </div>
         <p className="xs sec">
-          Agar akurat tanpa API berbayar, Anda dapat mengimpor file <strong>.SRT/.VTT</strong>, menempel teks, atau mendikte lewat mikrofon browser. Jika dikosongkan, sistem tidak akan mengarang ucapan.
+          Agar akurat tanpa API berbayar, Anda dapat mengimpor file <strong>.SRT/.VTT</strong>, menempel teks, atau mendikte lewat mikrofon browser. Dipakai untuk deteksi topik otomatis & analisis YouTube.
         </p>
 
         <input
@@ -448,6 +385,27 @@ export default function StudioView({
           })}
         </div>
       </section>
+
+      {/* Pengaturan Durasi Sederhana (60–180 dtk) */}
+      <div className="panel" style={{ padding: '12px 14px', gap: 8 }}>
+        <div className="field-label">
+          <label htmlFor="input-target-duration">Target Durasi Shorts (9:16)</label>
+          <span className="mono" style={{ color: 'var(--text-primary)' }}>{targetDuration} detik</span>
+        </div>
+        <div className="range-wrap">
+          <span className="xs mono muted">60s</span>
+          <input
+            id="input-target-duration"
+            type="range"
+            min={60}
+            max={180}
+            step={5}
+            value={targetDuration}
+            onChange={(e) => onChangeTargetDuration(Number(e.target.value))}
+          />
+          <span className="xs mono muted">180s</span>
+        </div>
+      </div>
 
       {/* Primary Action */}
       <button

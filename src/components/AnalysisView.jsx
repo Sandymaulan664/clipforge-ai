@@ -230,6 +230,19 @@ export default function AnalysisView({
               <h2 className="panel-title">Konsep & Hook Orisinal</h2>
               <span className="status-chip">{analysis.editorial.concept.category}</span>
             </div>
+            {analysis.detected && (
+              <div className="audit-item pass">
+                <CheckCircle2 size={15} />
+                <div>
+                  <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                    Topik Otomatis: {analysis.detected.topic}
+                  </div>
+                  <div className="xs sec">
+                    Keyakinan: <strong>{analysis.detected.confidence}</strong> · {analysis.detected.detectionNote}
+                  </div>
+                </div>
+              </div>
+            )}
             <div className="small sec">
               <strong style={{ color: 'var(--text-primary)' }}>Nilai Tambah:</strong> {analysis.editorial.concept.addedValue}
             </div>

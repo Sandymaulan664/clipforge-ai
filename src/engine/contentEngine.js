@@ -18,6 +18,178 @@ export const CONTENT_CATEGORIES = [
   'Dokumenter informatif',
 ];
 
+const CATEGORY_KEYWORDS = [
+  {
+    category: 'Sains dan teknologi',
+    words: ['sains', 'fisika', 'kimia', 'biologi', 'astronomi', 'planet', 'langit', 'cahaya', 'rayleigh', 'atom', 'energi', 'listrik', 'teknologi', 'ai', 'komputer', 'kode', 'coding', 'aplikasi', 'hp', 'android', 'satelit', 'gps', 'robot', 'internet', 'mesin', 'chip', 'cpu', 'ram', 'baterai', 'luar angkasa', 'gravitasi', 'cuaca', 'science', 'physics', 'tech', 'space'],
+  },
+  {
+    category: 'Sejarah yang terverifikasi',
+    words: ['sejarah', 'abad', 'kerajaan', 'nusantara', 'majapahit', 'sriwijaya', 'perang', 'kemerdekaan', 'arsip', 'kuno', 'peninggalan', 'peradaban', 'tahun', 'tokoh sejarah', 'monumen', 'museum', 'history', 'ancient', 'empire'],
+  },
+  {
+    category: 'Dokumenter informatif',
+    words: ['dokumenter', 'investigasi', 'laporan', 'ekspedisi', 'kehidupan', 'ekosistem', 'alam', 'samudra', 'hutan', 'gunung', 'laut', 'masyarakat', 'budaya', 'pekerjaan', 'industri', 'proses', 'documentary', 'nature'],
+  },
+  {
+    category: 'Cerita inspiratif',
+    words: ['inspiratif', 'kisah', 'perjuangan', 'semangat', 'motivasi', 'pengalaman', 'bangkit', 'mimpi', 'sukses', 'gagal', 'ketekunan', 'pelajaran hidup', 'kebaikan', 'harapan', 'story', 'journey'],
+  },
+  {
+    category: 'Fakta menarik',
+    words: ['fakta', 'tahukah', 'unik', 'menarik', 'rahasia ilmiah', 'alasan', 'mengapa', 'kenapa', 'ternyata', 'jarang diketahui', 'rekor', 'fenomena', 'trivia', 'facts'],
+  },
+  {
+    category: 'Pengetahuan umum',
+    words: ['umum', 'ekonomi', 'uang', 'keuangan', 'hukum', 'bahasa', 'geografi', 'negara', 'kota', 'psikologi', 'kesehatan', 'nutrisi', 'tidur', 'otak', 'produktif', 'kebiasaan', 'tips'],
+  },
+  {
+    category: 'Edukasi',
+    words: ['belajar', 'edukasi', 'penjelasan', 'tutorial', 'cara kerja', 'panduan', 'konsep', 'prinsip', 'materi', 'pelajaran', 'sekolah', 'kampus', 'matematika', 'rumus', 'dasar', 'ringkasan'],
+  },
+];
+
+function isGenericCameraName(name) {
+  return /^(vid|img|mov|pxl|dsc|screen|record|video|clip|whatsapp|telegram)[-_0-9a-z]*$/i.test(name.trim()) &&
+    !/[a-z]{5,}/i.test(name.replace(/^(vid|img|mov|pxl|dsc|screen|record|video|clip|whatsapp|telegram)/i, ''));
+}
+
+function cleanFileNameToTopic(fileName) {
+  if (!fileName) return '';
+  const raw = fileName
+    .replace(/\.[^.]+$/, '')
+    .replace(/[-_]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!raw || isGenericCameraName(raw.replace(/\s+/g, ''))) return '';
+  // Ubah huruf awal menjadi kapital agar rapi
+  return raw.charAt(0).toUpperCase() + raw.slice(1);
+}
+
+/**
+ * Deteksi otomatis topik, kategori prioritas, dan sudut penyampaian orisinal
+ * secara JUJUR dari sinyal nyata (judul YouTube, deskripsi, transkrip, nama file, & metrik visual/audio).
+ */
+export function autoDetectContentProfile({
+  fileName = '',
+  transcriptText = '',
+  parsedTranscript = null,
+  visual = null,
+  audio = null,
+  youtubeTitle = '',
+  youtubeDescription = '',
+  duration = 0,
+}) {
+  const cleanTranscript = (parsedTranscript?.plainText || transcriptText || '').trim();
+  const cleanFileTopic = cleanFileNameToTopic(fileName);
+  const ytTitleClean = (youtubeTitle || '').trim();
+  const ytDescClean = (youtubeDescription || '').trim();
+
+  const corpus = [ytTitleClean, ytDescClean, cleanTranscript, cleanFileTopic]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+
+  // Hitung skor kategori dari kecocokan kata kunci nyata
+  let bestCat = 'Edukasi';
+  let bestHits = 0;
+  let matchedWords = [];
+
+  if (corpus.length > 0) {
+    for (const item of CATEGORY_KEYWORDS) {
+      let hits = 0;
+      const found = [];
+      for (const kw of item.words) {
+        if (corpus.includes(kw)) {
+          hits += kw.includes(' ') ? 2 : 1;
+          found.push(kw);
+        }
+      }
+      if (hits > bestHits) {
+        bestHits = hits;
+        bestCat = item.category;
+        matchedWords = found.slice(0, 4);
+      }
+    }
+  }
+
+  // Fallback jujur dari karakter visual/tempo jika teks kosong
+  let sourceBasis = 'teks';
+  if (bestHits === 0) {
+    if (visual) {
+      if (visual.cutsPerMinute >= 16) bestCat = 'Fakta menarik';
+      else if (visual.avgWarmth > 0.05) bestCat = 'Sejarah yang terverifikasi';
+      else if (visual.avgWarmth < -0.025) bestCat = 'Sains dan teknologi';
+      else if (visual.cutsPerMinute < 5 && (duration || 0) >= 60) bestCat = 'Dokumenter informatif';
+      else bestCat = 'Edukasi';
+      sourceBasis = 'visual-default';
+    } else {
+      bestCat = 'Edukasi';
+      sourceBasis = 'minimal';
+    }
+  } else if (ytTitleClean || cleanTranscript) {
+    sourceBasis = cleanTranscript ? 'transkrip' : 'judul';
+  } else {
+    sourceBasis = 'nama-file';
+  }
+
+  // Deteksi topik utama dari sinyal terbaik yang tersedia (tidak mengarang!)
+  let topic = '';
+  let topicSource = '';
+  if (ytTitleClean) {
+    topic = ytTitleClean.length > 90 ? ytTitleClean.slice(0, 87).trim() + '...' : ytTitleClean;
+    topicSource = 'Judul YouTube';
+  } else if (cleanTranscript) {
+    const firstSentence = cleanTranscript
+      .replace(/\s+/g, ' ')
+      .split(/(?<=[.!?])\s+/)[0]
+      .trim();
+    topic = firstSentence.length > 84
+      ? firstSentence.slice(0, 81).replace(/\s+\S*$/, '') + '...'
+      : firstSentence;
+    topicSource = 'Kalimat awal transkrip';
+  } else if (cleanFileTopic) {
+    topic = cleanFileTopic;
+    topicSource = 'Nama file video';
+  } else {
+    const durTag = duration > 0 ? ` (${Math.round(duration)} dtk)` : '';
+    topic = `Ringkasan Video${durTag}`;
+    topicSource = 'Label dasar (tanpa transkrip)';
+  }
+
+  const confidence =
+    bestHits >= 3 ? 'Tinggi' : bestHits >= 1 ? 'Sedang' : 'Rendah';
+
+  const originalAngle =
+    bestCat === 'Sains dan teknologi'
+      ? `Menjelaskan mekanisme inti "${topic}" secara runtut dan mudah dipahami dalam format vertikal 9:16.`
+      : bestCat === 'Sejarah yang terverifikasi'
+        ? `Menyajikan konteks kronologis dan poin penting dari "${topic}" dengan penyampaian informatif.`
+        : bestCat === 'Dokumenter informatif'
+          ? `Merangkum alur visual dan fakta utama dari "${topic}" menjadi sajian singkat bernilai tambah.`
+          : bestCat === 'Cerita inspiratif'
+            ? `Menyoroti pelajaran bermakna dan inti alur cerita dari "${topic}" tanpa dramatisasi berlebihan.`
+            : `Menyusun poin paling berguna dari "${topic}" agar jelas, padat, dan langsung dipahami di layar HP.`;
+
+  const detectionNote =
+    sourceBasis === 'transkrip' || sourceBasis === 'judul' || sourceBasis === 'nama-file'
+      ? `Otomatis dari ${topicSource} · kata kunci: ${matchedWords.join(', ') || bestCat}.`
+      : audio?.available
+        ? `Belum ada teks transkrip; kategori awal diperkirakan dari ritme visual/audio (${visual?.cutsPerMinute?.toFixed(1) || 0} potong/mnt). Tambahkan SRT/dikte untuk deteksi topik lebih akurat.`
+        : 'Data teks terbatas; sistem memakai kategori default Edukasi tanpa mengarang topik.';
+
+  return {
+    category: bestCat,
+    topic,
+    originalAngle,
+    confidence,
+    topicSource,
+    matchedWords,
+    sourceBasis,
+    detectionNote,
+  };
+}
+
 const CLICKBAIT_PATTERNS = [
   { re: /\b(viral gila|wajib tonton|shocking|tak disangka|bikin melongo|gila banget)\b/i, label: 'Bahasa sensasional/clickbait' },
   { re: /\b(100%\s*pasti|dijamin berhasil|rahasia yang disembunyikan|tidak ingin anda tahu)\b/i, label: 'Klaim absolut/konspirasi tanpa bukti' },
