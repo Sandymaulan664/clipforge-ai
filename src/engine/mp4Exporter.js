@@ -1,24 +1,28 @@
 /**
- * Engine Rendering MP4 Nyata — WebCodecs (H.264 + AAC) + mp4-muxer
- * dengan fallback otomatis ke MediaRecorder jika browser/RAM terbatas.
+ * Engine Rendering MP4 Berkecepatan Tinggi — WebCodecs (H.264 Baseline Ultrafast + AAC) + mp4-muxer
  *
- * Fitur keamanan perangkat POCO X6 (8 GB RAM):
- * - Default 720x1280 @ 30 FPS (opsional 1080x1920 @ 30 FPS)
- * - Backpressure pada VideoEncoder.encodeQueueSize agar RAM tidak melonjak
- * - Frame langsung di-close() setelah encode
- * - Tombol Batal (AbortSignal) membersihkan seluruh resource
- * - Verifikasi byte header `ftyp` nyata sebelum menyatakan MP4 valid
+ * Perbaikan arsitektur utama untuk POCO X6 (RAM 6 GB, Android 16 / HyperOS):
+ * 1. ELIMINASI seek-per-frame (penyebab utama 2.000 detik!):
+ *    Memutar `<video>` secara BERURUTAN (sequential decode, 1x seek per segmen saja)
+ *    dengan `requestVideoFrameCallback` + `playbackRate` adaptif (1x atau 2x Turbo).
+ *    Jika video 105 dtk memiliki 4 segmen, decoder hanya melakukan 4 seek — bukan 3.150 seek!
+ * 2. Offscreen Layer Caching (`createFrameLayerCache`):
+ *    Tanpa CSS `blur(22px)`, tanpa `ctx.filter` per frame, tanpa redraw teks statis.
+ * 3. H.264 Baseline Profile (`avc1.42001f`) + `hardwareAcceleration: 'prefer-hardware'`
+ *    + `latencyMode: 'realtime'` (ekuivalen preset ultrafast, tanpa B-frames).
+ * 4. Event-driven backpressure (`ondequeue`) & reuse audio Float32Array agar RAM 6 GB stabil.
+ * 5. Sinkronisasi A/V terkunci: video frame timestamp & audio chunk timestamp sama-sama
+ *    diturunkan dari koordinat segmen aktif `outputTime` (0 .. totalDuration).
  */
 
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
-import { renderShortFrame } from './canvasRenderer';
-import { mapOutputTimeToSource } from './contentEngine';
+import { createFrameLayerCache, renderShortFrameFast } from './canvasRenderer';
 import { getJsHeapInfo } from './deviceCheck';
 
-function seekExact(video, timeSec) {
+function seekOnce(video, timeSec) {
   return new Promise((resolve) => {
     const clamped = Math.max(0, Math.min(timeSec, Math.max(0, (video.duration || 1) - 0.04)));
-    if (Math.abs(video.currentTime - clamped) < 0.015 && video.readyState >= 2) {
+    if (Math.abs(video.currentTime - clamped) < 0.04 && video.readyState >= 2) {
       resolve();
       return;
     }
@@ -28,8 +32,7 @@ function seekExact(video, timeSec) {
       done = true;
       cleanup();
       resolve();
-    }, 1500);
-
+    }, 2000);
     const onSeeked = () => {
       if (done) return;
       done = true;
@@ -45,20 +48,21 @@ function seekExact(video, timeSec) {
   });
 }
 
-function waitForQueueDrain(encoder, maxQueue = 8) {
+function waitQueueSpace(encoder, maxQueue = 12) {
+  if (!encoder || encoder.state !== 'configured' || encoder.encodeQueueSize <= maxQueue) {
+    return Promise.resolve();
+  }
   return new Promise((resolve) => {
-    if (!encoder || encoder.state !== 'configured' || encoder.encodeQueueSize <= maxQueue) {
+    const finish = () => {
+      encoder.removeEventListener?.('dequeue', onDequeue);
+      clearTimeout(fallbackTimer);
       resolve();
-      return;
-    }
-    const tick = () => {
-      if (!encoder || encoder.state !== 'configured' || encoder.encodeQueueSize <= maxQueue) {
-        resolve();
-        return;
-      }
-      setTimeout(tick, 12);
     };
-    tick();
+    const onDequeue = () => {
+      if (encoder.state !== 'configured' || encoder.encodeQueueSize <= maxQueue) finish();
+    };
+    const fallbackTimer = setTimeout(finish, 40);
+    encoder.addEventListener?.('dequeue', onDequeue);
   });
 }
 
@@ -71,7 +75,6 @@ export async function verifyMp4Header(blob) {
     const boxType = String.fromCharCode(head[4] || 0, head[5] || 0, head[6] || 0, head[7] || 0);
     const brand = String.fromCharCode(head[8] || 0, head[9] || 0, head[10] || 0, head[11] || 0);
     const isMp4 = boxType === 'ftyp';
-    // Cek signature WebM EBML (0x1A 0x45 0xDF 0xA3)
     const isWebm = head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3;
     return { isMp4, isWebm, boxType, brand: brand.trim() };
   } catch {
@@ -81,6 +84,7 @@ export async function verifyMp4Header(blob) {
 
 /**
  * Mencampur audio segmen sumber + optional voiceover ke satu AudioBuffer stereo 48kHz.
+ * Dibatasi hemat RAM untuk perangkat 6 GB.
  */
 async function buildMixedAudioBuffer({ sourceFile, voiceoverBlob, segments, totalDuration, sourceVolume = 1, voiceoverVolume = 1 }) {
   const sampleRate = 48000;
@@ -90,10 +94,12 @@ async function buildMixedAudioBuffer({ sourceFile, voiceoverBlob, segments, tota
 
   let srcAudio = null;
   let voAudio = null;
-  const tempCtx = new (window.AudioContext || window.webkitAudioContext)();
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return null;
+  const tempCtx = new AudioCtx();
 
   try {
-    if (sourceFile && sourceFile.size <= 120 * 1024 * 1024 && sourceVolume > 0) {
+    if (sourceFile && sourceFile.size <= 100 * 1024 * 1024 && sourceVolume > 0) {
       try {
         const buf = await sourceFile.arrayBuffer();
         srcAudio = await tempCtx.decodeAudioData(buf);
@@ -126,16 +132,17 @@ async function buildMixedAudioBuffer({ sourceFile, voiceoverBlob, segments, tota
 
     let outCursor = 0;
     for (const seg of included) {
-      if (seg.start >= srcAudio.duration) continue;
-      const playDur = Math.min(seg.duration, srcAudio.duration - seg.start);
-      if (playDur <= 0.05) {
+      if (seg.start >= srcAudio.duration) {
         outCursor += seg.duration;
         continue;
       }
-      const node = offline.createBufferSource();
-      node.buffer = srcAudio;
-      node.connect(srcGain);
-      node.start(outCursor, seg.start, playDur);
+      const playDur = Math.min(seg.duration, srcAudio.duration - seg.start);
+      if (playDur > 0.05) {
+        const node = offline.createBufferSource();
+        node.buffer = srcAudio;
+        node.connect(srcGain);
+        node.start(outCursor, seg.start, playDur);
+      }
       outCursor += seg.duration;
     }
   }
@@ -150,36 +157,83 @@ async function buildMixedAudioBuffer({ sourceFile, voiceoverBlob, segments, tota
     voNode.start(0, 0, Math.min(voAudio.duration, totalDuration));
   }
 
-  return await offline.startRendering();
+  const mixed = await offline.startRendering();
+  // Lepaskan referensi sumber audio segera agar RAM 6 GB cepat kembali lega
+  srcAudio = null;
+  voAudio = null;
+  return mixed;
 }
 
-async function selectSupportedH264Codec(width, height, bitrate, fps) {
+/**
+ * Memilih konfigurasi encoder H.264 tercepat (Baseline / Ultrafast / Hardware)
+ * yang benar-benar didukung oleh perangkat.
+ */
+async function selectFastH264Config(width, height, bitrate, fps) {
+  // Prioritaskan Baseline Profile (tanpa B-frames / CABAC → encoding paling cepat di Android!)
   const codecs =
     width >= 1080
-      ? ['avc1.640028', 'avc1.4d0028', 'avc1.420028']
-      : ['avc1.42001f', 'avc1.4d0028', 'avc1.640028'];
+      ? ['avc1.420028', 'avc1.4d0028', 'avc1.640028']
+      : ['avc1.42001f', 'avc1.420028', 'avc1.4d0028', 'avc1.640028'];
 
-  for (const codec of codecs) {
-    try {
-      const res = await VideoEncoder.isConfigSupported({
-        codec,
-        width,
-        height,
-        bitrate,
-        framerate: fps,
-      });
-      if (res.supported) return codec;
-    } catch {
-      // Next codec
+  const hwModes = ['prefer-hardware', 'no-preference'];
+
+  for (const hw of hwModes) {
+    for (const codec of codecs) {
+      const variants = [
+        {
+          codec,
+          width,
+          height,
+          bitrate,
+          framerate: fps,
+          hardwareAcceleration: hw,
+          latencyMode: 'realtime', // ekuivalen ultrafast (zero-reorder latency)
+          bitrateMode: 'variable',
+          avc: { format: 'avc' },
+        },
+        {
+          codec,
+          width,
+          height,
+          bitrate,
+          framerate: fps,
+          hardwareAcceleration: hw,
+          latencyMode: 'realtime',
+          avc: { format: 'avc' },
+        },
+        {
+          codec,
+          width,
+          height,
+          bitrate,
+          framerate: fps,
+          hardwareAcceleration: hw,
+          avc: { format: 'avc' },
+        },
+      ];
+      for (const cfg of variants) {
+        try {
+          const res = await VideoEncoder.isConfigSupported(cfg);
+          if (res.supported) {
+            return {
+              config: cfg,
+              label: `${codec} · ${hw === 'prefer-hardware' ? 'HW' : 'SW/Auto'}${cfg.latencyMode === 'realtime' ? ' · Ultrafast' : ''}`,
+            };
+          }
+        } catch {
+          // Coba varian berikutnya
+        }
+      }
     }
   }
   return null;
 }
 
 /**
- * Ekspor utama menggunakan WebCodecs H.264 + AAC + mp4-muxer.
+ * Ekspor cepat utama: Sequential Playback Decoding (1x seek/segmen, BUKAN seek-per-frame!)
+ * + Layer-Cached Canvas + WebCodecs H.264 Baseline Ultrafast + AAC + mp4-muxer.
  */
-async function exportWithWebCodecs({
+async function exportSequentialWebCodecs({
   sourceFile,
   segments,
   subtitleCues,
@@ -195,6 +249,7 @@ async function exportWithWebCodecs({
   height,
   fps,
   bitrate,
+  playbackRateTarget = 1.0,
   signal,
   onProgress,
 }) {
@@ -202,13 +257,23 @@ async function exportWithWebCodecs({
   const totalDuration = included.reduce((a, s) => a + s.duration, 0);
   if (totalDuration <= 0.5) throw new Error('Tidak ada segmen aktif untuk dirender.');
 
-  const h264Codec = await selectSupportedH264Codec(width, height, bitrate, fps);
-  if (!h264Codec) {
+  const encPick = await selectFastH264Config(width, height, bitrate, fps);
+  if (!encPick) {
     throw new Error('Perangkat/browser belum mendukung WebCodecs H.264 pada resolusi ini.');
   }
 
-  onProgress?.({ phase: 'Menyiapkan audio & frame...', percent: 2, frame: 0, totalFrames: Math.ceil(totalDuration * fps), fpsActual: 0, etaSec: null });
+  const totalTargetFrames = Math.max(1, Math.ceil(totalDuration * fps));
+  onProgress?.({
+    phase: `Menyiapkan encoder (${encPick.label})...`,
+    percent: 2,
+    frame: 0,
+    totalFrames: totalTargetFrames,
+    fpsActual: 0,
+    etaSec: null,
+    encoderLabel: encPick.label,
+  });
 
+  // Cek & siapkan audio AAC lebih awal
   let canEncodeAac = false;
   let mixedAudio = null;
   if (typeof window.AudioEncoder === 'function' && typeof window.AudioData === 'function') {
@@ -239,11 +304,7 @@ async function exportWithWebCodecs({
   const target = new ArrayBufferTarget();
   const muxer = new Muxer({
     target,
-    video: {
-      codec: 'avc',
-      width,
-      height,
-    },
+    video: { codec: 'avc', width, height },
     ...(canEncodeAac
       ? {
           audio: {
@@ -261,15 +322,7 @@ async function exportWithWebCodecs({
     output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
     error: (err) => { encoderError = err; },
   });
-
-  videoEncoder.configure({
-    codec: h264Codec,
-    width,
-    height,
-    bitrate,
-    framerate: fps,
-    avc: { format: 'avc' },
-  });
+  videoEncoder.configure(encPick.config);
 
   let audioEncoder = null;
   if (canEncodeAac && mixedAudio) {
@@ -285,113 +338,238 @@ async function exportWithWebCodecs({
     });
   }
 
-  // Muat video sumber
+  // Siapkan canvas opaque (tanpa alpha channel!) & cache layer statis sekali saja
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const cache = createFrameLayerCache({
+    width,
+    height,
+    template,
+    title,
+    category,
+    hookText,
+    referenceAccent,
+  });
+
   const videoUrl = URL.createObjectURL(sourceFile);
   const videoEl = document.createElement('video');
   videoEl.muted = true;
   videoEl.playsInline = true;
   videoEl.preload = 'auto';
 
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-
-  const totalFrames = Math.max(1, Math.ceil(totalDuration * fps));
   const frameDurationUs = Math.round(1_000_000 / fps);
+  const keyFrameInterval = fps * 3; // Lebih jarang = encode jauh lebih cepat & file hemat!
   const startTimeMs = performance.now();
+  let nextFrameIndex = 0;
+  let cueSearchIdx = 0;
+
+  const findCueFast = (outTime) => {
+    while (cueSearchIdx < subtitleCues.length && subtitleCues[cueSearchIdx].end <= outTime) {
+      cueSearchIdx++;
+    }
+    const c = subtitleCues[cueSearchIdx];
+    if (c && outTime >= c.start && outTime < c.end) return c;
+    return null;
+  };
+
+  const encodeCurrentCanvasAtIndex = async (frameIdx, seg, outTime) => {
+    const activeCue = findCueFast(outTime);
+    renderShortFrameFast({
+      ctx,
+      cache,
+      videoEl,
+      template,
+      outputTime: outTime,
+      totalDuration,
+      segment: seg,
+      activeCue,
+      hookText,
+    });
+
+    const vf = new VideoFrame(canvas, {
+      timestamp: frameIdx * frameDurationUs,
+      duration: frameDurationUs,
+    });
+    videoEncoder.encode(vf, { keyFrame: frameIdx % keyFrameInterval === 0 });
+    vf.close(); // Bebaskan langsung memori GPU/RAM frame!
+
+    if (videoEncoder.encodeQueueSize > 12) {
+      await waitQueueSpace(videoEncoder, 6);
+    }
+  };
 
   try {
     await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('Waktu muat video sumber habis.')), 10000);
+      const timer = setTimeout(() => reject(new Error('Waktu muat video sumber habis.')), 12000);
       videoEl.onloadeddata = () => { clearTimeout(timer); resolve(); };
       videoEl.onerror = () => { clearTimeout(timer); reject(new Error('Video sumber gagal dimuat untuk render.')); };
       videoEl.src = videoUrl;
     });
 
-    // Encode semua frame video berurutan
-    for (let i = 0; i < totalFrames; i++) {
-      if (signal?.aborted) {
-        throw new Error('Render dibatalkan oleh pengguna.');
+    // PROSES SEGMEN BERURUTAN — HANYA 1x SEEK PER SEGMEN!
+    let outCursor = 0;
+    const useRvfc = typeof videoEl.requestVideoFrameCallback === 'function';
+
+    for (let sIdx = 0; sIdx < included.length; sIdx++) {
+      if (signal?.aborted) throw new Error('Render dibatalkan oleh pengguna.');
+      if (encoderError) throw new Error('Encoder video gagal: ' + (encoderError.message || String(encoderError)));
+
+      const seg = included[sIdx];
+      const segStartOut = outCursor;
+      const segEndOut = outCursor + seg.duration;
+      const segEndTargetFrame = Math.min(totalTargetFrames, Math.ceil(segEndOut * fps));
+      cueSearchIdx = 0;
+
+      await seekOnce(videoEl, seg.start);
+
+      // Sesuaikan kecepatan putar (aman untuk RAM 6 GB)
+      try {
+        videoEl.playbackRate = Math.max(1, Math.min(2, playbackRateTarget));
+      } catch {
+        videoEl.playbackRate = 1;
       }
-      if (encoderError) {
-        throw new Error('Encoder video gagal: ' + (encoderError.message || String(encoderError)));
-      }
 
-      const outputTime = i / fps;
-      const mapped = mapOutputTimeToSource(outputTime, segments);
-      await seekExact(videoEl, mapped.sourceTime);
-
-      const activeCue = subtitleCues.find((c) => outputTime >= c.start && outputTime < c.end) || null;
-
-      renderShortFrame({
-        ctx,
-        width,
-        height,
-        videoEl,
-        template,
-        outputTime,
-        totalDuration,
-        segment: mapped.segment,
-        activeCue,
-        hookText,
-        title,
-        category,
-        referenceAccent,
-        showSafeGuides: false,
+      let activeRate = videoEl.playbackRate || 1;
+      await videoEl.play().catch(() => {
+        throw new Error('Browser menolak memutar video sumber untuk decoding berurutan.');
       });
 
-      const vf = new VideoFrame(canvas, {
-        timestamp: i * frameDurationUs,
-        duration: frameDurationUs,
+      await new Promise((resolve, reject) => {
+        let finished = false;
+        let lastReportMs = 0;
+        let rafId = null;
+
+        const doneSeg = (err) => {
+          if (finished) return;
+          finished = true;
+          if (rafId) cancelAnimationFrame(rafId);
+          videoEl.pause();
+          if (err) reject(err);
+          else resolve();
+        };
+
+        const processSample = async (mediaTime) => {
+          if (finished) return;
+          if (signal?.aborted) {
+            doneSeg(new Error('Render dibatalkan oleh pengguna.'));
+            return;
+          }
+          if (encoderError) {
+            doneSeg(new Error('Encoder video gagal: ' + (encoderError.message || String(encoderError))));
+            return;
+          }
+
+          // Hitung posisi outputTime yang terkunci pada mediaTime video asli (A/V sync presisi!)
+          const localTime = Math.max(0, Math.min(seg.duration, mediaTime - seg.start));
+          const curOutTime = segStartOut + localTime;
+          const targetIdxForNow = Math.min(segEndTargetFrame - 1, Math.floor(curOutTime * fps));
+
+          // Jika sumber < 30fps atau playbackRate > 1, isi celah frame hingga targetIdxForNow
+          // sehingga durasi & sinkronisasi audio-video tetap 100% akurat!
+          let encodedAny = false;
+          while (nextFrameIndex <= targetIdxForNow && nextFrameIndex < segEndTargetFrame) {
+            await encodeCurrentCanvasAtIndex(nextFrameIndex, seg, nextFrameIndex / fps);
+            nextFrameIndex++;
+            encodedAny = true;
+            // Cegah stall panjang jika terjadi gap besar
+            if (videoEncoder.encodeQueueSize > 16) break;
+          }
+
+          // Turunkan otomatis turbo 2x -> 1x jika queue encoder mulai penuh (RAM 6 GB guard!)
+          if (activeRate > 1 && videoEncoder.encodeQueueSize > 10) {
+            activeRate = 1.0;
+            try { videoEl.playbackRate = 1.0; } catch { /* ignore */ }
+          }
+
+          const nowMs = performance.now();
+          if (encodedAny && nowMs - lastReportMs > 220) {
+            lastReportMs = nowMs;
+            const elapsedSec = Math.max(0.1, (nowMs - startTimeMs) / 1000);
+            const fpsActual = nextFrameIndex / elapsedSec;
+            const remain = Math.max(0, totalTargetFrames - nextFrameIndex);
+            const etaSec = fpsActual > 0 ? remain / fpsActual : null;
+            const percent = Math.round((nextFrameIndex / totalTargetFrames) * (canEncodeAac ? 88 : 96));
+            const heap = getJsHeapInfo();
+
+            if (heap && heap.ratio > 0.90) {
+              doneSeg(new Error('Memori browser hampir penuh (>90%). Turunkan resolusi ke 720p atau tutup aplikasi lain.'));
+              return;
+            }
+
+            onProgress?.({
+              phase: `Merender cepat ${nextFrameIndex}/${totalTargetFrames} (${activeRate}×)`,
+              percent,
+              frame: nextFrameIndex,
+              totalFrames: totalTargetFrames,
+              fpsActual: Number(fpsActual.toFixed(1)),
+              etaSec: etaSec !== null ? Math.ceil(etaSec) : null,
+              heapUsedMb: heap?.usedMb ?? null,
+              encoderLabel: encPick.label,
+            });
+          }
+
+          // Cek apakah segmen selesai
+          if (
+            mediaTime >= seg.end - 0.04 ||
+            videoEl.ended ||
+            nextFrameIndex >= segEndTargetFrame
+          ) {
+            // Lengkapi sisa frame segmen terakhir (biasanya 0–2 frame) agar A/V sync 100% pas!
+            while (nextFrameIndex < segEndTargetFrame) {
+              await encodeCurrentCanvasAtIndex(nextFrameIndex, seg, nextFrameIndex / fps);
+              nextFrameIndex++;
+            }
+            doneSeg();
+            return;
+          }
+
+          scheduleNext();
+        };
+
+        const scheduleNext = () => {
+          if (finished) return;
+          if (useRvfc) {
+            videoEl.requestVideoFrameCallback((_now, metadata) => {
+              processSample(metadata.mediaTime);
+            });
+          } else {
+            rafId = requestAnimationFrame(() => {
+              processSample(videoEl.currentTime);
+            });
+          }
+        };
+
+        // Tangani jika video berakhir lebih cepat dari perkiraan seg.end
+        videoEl.onended = () => {
+          processSample(seg.end);
+        };
+
+        scheduleNext();
       });
 
-      const isKeyFrame = i % (fps * 2) === 0;
-      videoEncoder.encode(vf, { keyFrame: isKeyFrame });
-      vf.close(); // Wajib langsung tutup untuk menjaga RAM POCO X6 tetap rendah!
-
-      await waitForQueueDrain(videoEncoder, 8);
-
-      if (i % 5 === 0 || i === totalFrames - 1) {
-        const elapsedSec = Math.max(0.1, (performance.now() - startTimeMs) / 1000);
-        const fpsActual = (i + 1) / elapsedSec;
-        const remain = totalFrames - (i + 1);
-        const etaSec = fpsActual > 0 ? remain / fpsActual : null;
-        const percent = Math.round(((i + 1) / totalFrames) * (canEncodeAac ? 88 : 96));
-        const heap = getJsHeapInfo();
-
-        if (heap && heap.ratio > 0.88) {
-          throw new Error('Memori browser hampir penuh (>88%). Turunkan resolusi ke 720p atau tutup tab lain.');
-        }
-
-        onProgress?.({
-          phase: `Merender frame ${i + 1}/${totalFrames}`,
-          percent,
-          frame: i + 1,
-          totalFrames,
-          fpsActual: Number(fpsActual.toFixed(1)),
-          etaSec: etaSec !== null ? Math.ceil(etaSec) : null,
-          heapUsedMb: heap?.usedMb ?? null,
-        });
-      }
+      outCursor = segEndOut;
     }
 
-    onProgress?.({ phase: 'Menutup stream video...', percent: 90, frame: totalFrames, totalFrames });
+    onProgress?.({ phase: 'Menutup stream video H.264...', percent: 90, frame: nextFrameIndex, totalFrames: totalTargetFrames });
     await videoEncoder.flush();
 
-    // Encode audio AAC secara chunked planar
+    // Encode audio AAC hemat alokasi (reuse satu Float32Array planar!)
     if (audioEncoder && mixedAudio) {
-      onProgress?.({ phase: 'Mengompresi audio AAC...', percent: 94, frame: totalFrames, totalFrames });
+      onProgress?.({ phase: 'Mengompresi audio AAC...', percent: 94, frame: nextFrameIndex, totalFrames: totalTargetFrames });
       const ch0 = mixedAudio.getChannelData(0);
       const ch1 = mixedAudio.getChannelData(1);
       const chunkSize = 1024;
       const totalSamples = mixedAudio.length;
+      const reusablePlanar = new Float32Array(chunkSize * 2);
+
       for (let offset = 0; offset < totalSamples; offset += chunkSize) {
         if (signal?.aborted) throw new Error('Render dibatalkan oleh pengguna.');
         const len = Math.min(chunkSize, totalSamples - offset);
-        const planar = new Float32Array(len * 2);
-        planar.set(ch0.subarray(offset, offset + len), 0);
-        planar.set(ch1.subarray(offset, offset + len), len);
+        const buf = len === chunkSize ? reusablePlanar : new Float32Array(len * 2);
+        buf.set(ch0.subarray(offset, offset + len), 0);
+        buf.set(ch1.subarray(offset, offset + len), len);
 
         const audioData = new AudioData({
           format: 'f32-planar',
@@ -399,32 +577,34 @@ async function exportWithWebCodecs({
           numberOfFrames: len,
           numberOfChannels: 2,
           timestamp: Math.round((offset / 48000) * 1_000_000),
-          data: planar,
+          data: buf,
         });
         audioEncoder.encode(audioData);
         audioData.close();
-        if (audioEncoder.encodeQueueSize > 20) {
-          await waitForQueueDrain(audioEncoder, 10);
+        if (audioEncoder.encodeQueueSize > 24) {
+          await waitQueueSpace(audioEncoder, 10);
         }
       }
       await audioEncoder.flush();
+      mixedAudio = null; // Bebaskan segera RAM audio!
     }
 
     if (encoderError) throw encoderError;
 
-    onProgress?.({ phase: 'Menyusun file MP4...', percent: 98, frame: totalFrames, totalFrames });
+    onProgress?.({ phase: 'Menyusun file MP4...', percent: 98, frame: nextFrameIndex, totalFrames: totalTargetFrames });
     muxer.finalize();
 
     const blob = new Blob([target.buffer], { type: 'video/mp4' });
     const header = await verifyMp4Header(blob);
     const elapsedSec = (performance.now() - startTimeMs) / 1000;
+    const avgFps = elapsedSec > 0 ? nextFrameIndex / elapsedSec : 0;
 
     return {
       blob,
       fileName: buildOutputFileName(title, width, height, 'mp4'),
       mimeType: 'video/mp4',
       container: 'MP4',
-      codec: canEncodeAac ? `${h264Codec} + AAC` : `${h264Codec} (tanpa audio)`,
+      codec: canEncodeAac ? `${encPick.config.codec} + AAC` : `${encPick.config.codec} (tanpa audio)`,
       hasAudio: canEncodeAac,
       width,
       height,
@@ -432,21 +612,29 @@ async function exportWithWebCodecs({
       duration: Number(totalDuration.toFixed(1)),
       size: blob.size,
       elapsedSec: Number(elapsedSec.toFixed(1)),
-      engine: 'WebCodecs + mp4-muxer',
+      avgFps: Number(avgFps.toFixed(1)),
+      engine: `WebCodecs Sequential (${encPick.label})`,
       headerVerified: header.isMp4,
       headerBox: `${header.boxType}/${header.brand}`,
+      seeksPerformed: included.length,
     };
   } finally {
+    cache.dispose();
     try { if (videoEncoder.state !== 'closed') videoEncoder.close(); } catch { /* ignore */ }
     try { if (audioEncoder && audioEncoder.state !== 'closed') audioEncoder.close(); } catch { /* ignore */ }
+    videoEl.onended = null;
+    videoEl.pause();
     videoEl.removeAttribute('src');
     videoEl.load();
     URL.revokeObjectURL(videoUrl);
+    canvas.width = 0;
+    canvas.height = 0;
   }
 }
 
 /**
- * Fallback real-time MediaRecorder jika WebCodecs tidak tersedia/gagal.
+ * Fallback real-time MediaRecorder (juga memakai layer-cached canvas cepat & 1x seek/segmen).
+ * Pada Chrome Android 16 (POCO X6), ini memanfaatkan hardware encoder Qualcomm MediaCodec langsung!
  */
 async function exportWithMediaRecorder({
   sourceFile,
@@ -476,9 +664,14 @@ async function exportWithMediaRecorder({
   if (totalDuration <= 0.5) throw new Error('Tidak ada segmen aktif untuk dirender.');
 
   const mime =
-    ['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'].find((m) =>
-      MediaRecorder.isTypeSupported(m)
-    ) || 'video/webm';
+    [
+      'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+      'video/mp4;codecs=avc1,mp4a.40.2',
+      'video/mp4',
+      'video/webm;codecs=vp8,opus',
+      'video/webm;codecs=vp9,opus',
+      'video/webm',
+    ].find((m) => MediaRecorder.isTypeSupported(m)) || 'video/webm';
 
   const isMp4Container = mime.includes('mp4');
   const ext = isMp4Container ? 'mp4' : 'webm';
@@ -492,32 +685,46 @@ async function exportWithMediaRecorder({
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const cache = createFrameLayerCache({
+    width,
+    height,
+    template,
+    title,
+    category,
+    hookText,
+    referenceAccent,
+  });
 
   const canvasStream = canvas.captureStream(fps);
   const tracks = [...canvasStream.getVideoTracks()];
 
   let audioCtx = null;
   let voAudioEl = null;
+  let voUrl = null;
   try {
-    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    const dest = audioCtx.createMediaStreamDestination();
-    const srcNode = audioCtx.createMediaElementSource(videoEl);
-    const srcGain = audioCtx.createGain();
-    srcGain.gain.value = voiceoverBlob ? sourceVolume * 0.3 : sourceVolume;
-    srcNode.connect(srcGain);
-    srcGain.connect(dest);
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (AudioCtx) {
+      audioCtx = new AudioCtx();
+      const dest = audioCtx.createMediaStreamDestination();
+      const srcNode = audioCtx.createMediaElementSource(videoEl);
+      const srcGain = audioCtx.createGain();
+      srcGain.gain.value = voiceoverBlob ? sourceVolume * 0.3 : sourceVolume;
+      srcNode.connect(srcGain);
+      srcGain.connect(dest);
 
-    if (voiceoverBlob) {
-      voAudioEl = document.createElement('audio');
-      voAudioEl.src = URL.createObjectURL(voiceoverBlob);
-      const voNode = audioCtx.createMediaElementSource(voAudioEl);
-      const voGain = audioCtx.createGain();
-      voGain.gain.value = voiceoverVolume;
-      voNode.connect(voGain);
-      voGain.connect(dest);
+      if (voiceoverBlob) {
+        voUrl = URL.createObjectURL(voiceoverBlob);
+        voAudioEl = document.createElement('audio');
+        voAudioEl.src = voUrl;
+        const voNode = audioCtx.createMediaElementSource(voAudioEl);
+        const voGain = audioCtx.createGain();
+        voGain.gain.value = voiceoverVolume;
+        voNode.connect(voGain);
+        voGain.connect(dest);
+      }
+      tracks.push(...dest.stream.getAudioTracks());
     }
-    tracks.push(...dest.stream.getAudioTracks());
   } catch {
     // Jika gagal attach audio, tetap rekam video
   }
@@ -533,79 +740,91 @@ async function exportWithMediaRecorder({
 
   try {
     await new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error('Timeout memuat video sumber.')), 10000);
+      const t = setTimeout(() => reject(new Error('Timeout memuat video sumber.')), 12000);
       videoEl.onloadeddata = () => { clearTimeout(t); resolve(); };
       videoEl.onerror = () => { clearTimeout(t); reject(new Error('Gagal memuat video sumber.')); };
       videoEl.src = videoUrl;
     });
 
-    const firstSeg = included[0];
-    await seekExact(videoEl, firstSeg.start);
-    recorder.start(250);
-    await videoEl.play().catch(() => {});
+    let cueIdx = 0;
+    const findCue = (t) => {
+      while (cueIdx < subtitleCues.length && subtitleCues[cueIdx].end <= t) cueIdx++;
+      const c = subtitleCues[cueIdx];
+      return c && t >= c.start && t < c.end ? c : null;
+    };
+
+    recorder.start(500);
     if (voAudioEl) voAudioEl.play().catch(() => {});
 
-    let outputTime = 0;
-    let lastWall = performance.now();
+    let outCursor = 0;
+    for (let sIdx = 0; sIdx < included.length; sIdx++) {
+      if (signal?.aborted) throw new Error('Render dibatalkan oleh pengguna.');
+      const seg = included[sIdx];
+      const segStartOut = outCursor;
+      await seekOnce(videoEl, seg.start);
+      await videoEl.play().catch(() => {});
 
-    await new Promise((resolve, reject) => {
-      const abortHandler = () => {
-        try { recorder.stop(); } catch { /* ignore */ }
-        reject(new Error('Render dibatalkan oleh pengguna.'));
-      };
-      if (signal) signal.addEventListener('abort', abortHandler, { once: true });
+      await new Promise((resolve, reject) => {
+        let stopped = false;
+        let raf = null;
+        let lastUi = 0;
 
-      const finish = () => {
-        if (signal) signal.removeEventListener('abort', abortHandler);
-        recorder.onstop = () => resolve();
-        try { recorder.stop(); } catch { resolve(); }
-      };
+        const finishSeg = (err) => {
+          if (stopped) return;
+          stopped = true;
+          if (raf) cancelAnimationFrame(raf);
+          videoEl.pause();
+          if (err) reject(err);
+          else resolve();
+        };
 
-      const step = async () => {
-        if (signal?.aborted) return;
-        const now = performance.now();
-        outputTime += Math.min(0.1, (now - lastWall) / 1000);
-        lastWall = now;
+        const tick = () => {
+          if (stopped) return;
+          if (signal?.aborted) { finishSeg(new Error('Render dibatalkan oleh pengguna.')); return; }
 
-        if (outputTime >= totalDuration) {
-          finish();
-          return;
-        }
+          const local = Math.max(0, videoEl.currentTime - seg.start);
+          const outTime = segStartOut + Math.min(seg.duration, local);
+          renderShortFrameFast({
+            ctx,
+            cache,
+            videoEl,
+            template,
+            outputTime: outTime,
+            totalDuration,
+            segment: seg,
+            activeCue: findCue(outTime),
+            hookText,
+          });
 
-        const mapped = mapOutputTimeToSource(outputTime, segments);
-        if (Math.abs(videoEl.currentTime - mapped.sourceTime) > 0.35) {
-          videoEl.currentTime = mapped.sourceTime;
-        }
-        const activeCue = subtitleCues.find((c) => outputTime >= c.start && outputTime < c.end) || null;
-        renderShortFrame({
-          ctx,
-          width,
-          height,
-          videoEl,
-          template,
-          outputTime,
-          totalDuration,
-          segment: mapped.segment,
-          activeCue,
-          hookText,
-          title,
-          category,
-          referenceAccent,
-          showSafeGuides: false,
-        });
+          const now = performance.now();
+          if (now - lastUi > 250) {
+            lastUi = now;
+            onProgress?.({
+              phase: `Rekam cepat hardware ${outTime.toFixed(1)}/${totalDuration.toFixed(1)} dtk`,
+              percent: Math.min(97, Math.round((outTime / totalDuration) * 97)),
+              frame: Math.floor(outTime * fps),
+              totalFrames: Math.ceil(totalDuration * fps),
+              fpsActual: fps,
+              etaSec: Math.ceil(Math.max(0, totalDuration - outTime)),
+              encoderLabel: `MediaRecorder (${ext.toUpperCase()})`,
+            });
+          }
 
-        onProgress?.({
-          phase: `Merekam real-time ${outputTime.toFixed(1)}/${totalDuration.toFixed(1)} dtk`,
-          percent: Math.min(97, Math.round((outputTime / totalDuration) * 97)),
-          frame: Math.floor(outputTime * fps),
-          totalFrames: Math.ceil(totalDuration * fps),
-          fpsActual: fps,
-          etaSec: Math.ceil(totalDuration - outputTime),
-        });
+          if (local >= seg.duration - 0.04 || videoEl.ended) {
+            finishSeg();
+            return;
+          }
+          raf = requestAnimationFrame(tick);
+        };
+        raf = requestAnimationFrame(tick);
+      });
 
-        requestAnimationFrame(step);
-      };
-      requestAnimationFrame(step);
+      outCursor += seg.duration;
+    }
+
+    await new Promise((resolve) => {
+      recorder.onstop = resolve;
+      try { recorder.stop(); } catch { resolve(); }
     });
 
     const blob = new Blob(chunks, { type: mime.split(';')[0] });
@@ -625,24 +844,27 @@ async function exportWithMediaRecorder({
       duration: Number(totalDuration.toFixed(1)),
       size: blob.size,
       elapsedSec: Number(elapsedSec.toFixed(1)),
-      engine: 'MediaRecorder (Fallback Real-Time)',
+      avgFps: Number(((totalDuration * fps) / Math.max(0.1, elapsedSec)).toFixed(1)),
+      engine: 'MediaRecorder Hardware Real-Time',
       headerVerified: isMp4Container ? header.isMp4 : header.isWebm,
       headerBox: isMp4Container ? `${header.boxType}/${header.brand}` : 'EBML/WebM',
+      seeksPerformed: included.length,
       fallbackNotice: isMp4Container
         ? null
-        : 'Browser ini tidak mendukung WebCodecs H.264 sehingga ekspor fallback ke WebM. Di Android Chrome 16 POCO X6, ekspor otomatis memakai MP4 H.264.',
+        : 'Browser ini tidak mendukung MediaRecorder MP4 sehingga hasil berformat WebM. Gunakan mode WebCodecs untuk file .MP4.',
     };
   } finally {
+    cache.dispose();
     videoEl.pause();
     videoEl.removeAttribute('src');
     videoEl.load();
     URL.revokeObjectURL(videoUrl);
-    if (voAudioEl) {
-      voAudioEl.pause();
-      URL.revokeObjectURL(voAudioEl.src);
-    }
+    if (voAudioEl) voAudioEl.pause();
+    if (voUrl) URL.revokeObjectURL(voUrl);
     if (audioCtx) audioCtx.close().catch(() => {});
     stream.getTracks().forEach((tr) => tr.stop());
+    canvas.width = 0;
+    canvas.height = 0;
   }
 }
 
@@ -657,31 +879,37 @@ function buildOutputFileName(title, width, height, ext) {
 }
 
 /**
- * Titik masuk publik untuk rendering MP4 dengan fallback aman.
+ * Titik masuk publik untuk rendering MP4 berkecepatan tinggi.
+ * mode: 'fast-1x' (default RAM 6 GB aman) | 'turbo-2x' | 'mediarecorder'
  */
 export async function renderAndExportVideo(options) {
   const use1080 = options.resolution === '1080p';
   const width = use1080 ? 1080 : 720;
   const height = use1080 ? 1920 : 1280;
   const fps = 30;
-  const bitrate = use1080 ? 6_000_000 : 3_200_000;
+  // Bitrate dioptimalkan: tajam untuk 9:16 edukasi, lebih cepat & hemat RAM/storage
+  const bitrate = use1080 ? 5_000_000 : 2_500_000;
+  const speedMode = options.speedMode || 'fast-1x';
+  const playbackRateTarget = speedMode === 'turbo-2x' ? 2.0 : 1.0;
 
-  const fullOpts = { ...options, width, height, fps, bitrate };
+  const fullOpts = { ...options, width, height, fps, bitrate, playbackRateTarget };
+
+  if (speedMode === 'mediarecorder') {
+    return await exportWithMediaRecorder(fullOpts);
+  }
 
   if (typeof window.VideoEncoder === 'function' && typeof window.VideoFrame === 'function') {
     try {
-      return await exportWithWebCodecs(fullOpts);
+      return await exportSequentialWebCodecs(fullOpts);
     } catch (err) {
       if (options.signal?.aborted || /dibatalkan/i.test(err?.message || '')) {
         throw err;
       }
-      // Jika 1080p gagal karena limit RAM/codec, beri pesan jelas agar user bisa pilih 720p
       if (use1080) {
-        throw new Error(`Render 1080p gagal di perangkat ini (${err.message}). Coba ulangi dengan 720p (ramah POCO X6).`);
+        throw new Error(`Render 1080p gagal (${err.message}). Turunkan ke 720p (aman untuk RAM 6 GB).`);
       }
-      // Fallback transparan ke MediaRecorder
       options.onProgress?.({
-        phase: 'WebCodecs tidak tersedia, beralih ke MediaRecorder...',
+        phase: 'WebCodecs sequential kendala, beralih ke MediaRecorder cepat...',
         percent: 2,
       });
       return await exportWithMediaRecorder(fullOpts);

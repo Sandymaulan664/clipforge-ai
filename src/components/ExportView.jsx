@@ -51,6 +51,7 @@ export default function ExportView({
   onGoPreview,
 }) {
   const [resolution, setResolution] = useState('720p');
+  const [speedMode, setSpeedMode] = useState('fast-1x');
   const [rendering, setRendering] = useState(false);
   const [progress, setProgress] = useState(null);
   const [renderError, setRenderError] = useState(null);
@@ -72,7 +73,7 @@ export default function ExportView({
     ? analysis?.templateRecs?.primary?.appliedRefAccent
     : null;
 
-  const estMb = Math.round(((resolution === '1080p' ? 6.0 : 3.2) * Math.max(1, totalDuration)) / 8);
+  const estMb = Math.round(((resolution === '1080p' ? 5.0 : 2.5) * Math.max(1, totalDuration)) / 8);
 
   const canRender = Boolean(sourceFile && analysis && isApproved && copyrightConfirmed && totalDuration > 0.5);
 
@@ -86,7 +87,7 @@ export default function ExportView({
       setOutputUrl(null);
     }
     setOutput(null);
-    setProgress({ phase: 'Memulai encoder...', percent: 1 });
+    setProgress({ phase: 'Memulai encoder cepat...', percent: 1 });
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -105,6 +106,7 @@ export default function ExportView({
         sourceVolume,
         voiceoverVolume,
         resolution,
+        speedMode,
         signal: controller.signal,
         onProgress: (p) => setProgress(p),
       });
@@ -160,7 +162,7 @@ export default function ExportView({
     <>
       <div className="view-header">
         <h1>Ekspor MP4 & Pengujian</h1>
-        <p>Render langsung di perangkat dengan perlindungan RAM untuk POCO X6 (8 GB RAM, Android 16 / HyperOS).</p>
+        <p>Render cepat sequential (1× seek per segmen) + H.264 Baseline Ultrafast ramah POCO X6 (RAM 6–8 GB).</p>
       </div>
 
       {/* Capability Diagnostics */}
@@ -226,6 +228,47 @@ export default function ExportView({
           >
             1080p (Full HD)
           </button>
+        </div>
+
+        <div className="field">
+          <span className="field-label">Mode Kecepatan (Anti-Lambat)</span>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6 }}>
+            <button
+              id="btn-speed-1x"
+              type="button"
+              className={`btn btn-sm ${speedMode === 'fast-1x' ? 'btn-primary' : ''}`}
+              style={{ padding: '7px 4px', fontSize: 11.5, whiteSpace: 'nowrap' }}
+              onClick={() => setSpeedMode('fast-1x')}
+              disabled={rendering}
+            >
+              Cepat 1×
+            </button>
+            <button
+              id="btn-speed-2x"
+              type="button"
+              className={`btn btn-sm ${speedMode === 'turbo-2x' ? 'btn-primary' : ''}`}
+              style={{ padding: '7px 4px', fontSize: 11.5, whiteSpace: 'nowrap' }}
+              onClick={() => setSpeedMode('turbo-2x')}
+              disabled={rendering}
+            >
+              Turbo 2×
+            </button>
+            <button
+              id="btn-speed-rec"
+              type="button"
+              className={`btn btn-sm ${speedMode === 'mediarecorder' ? 'btn-primary' : ''}`}
+              style={{ padding: '7px 4px', fontSize: 11.5, whiteSpace: 'nowrap' }}
+              onClick={() => setSpeedMode('mediarecorder')}
+              disabled={rendering}
+            >
+              Recorder
+            </button>
+          </div>
+          <span className="xs muted">
+            {speedMode === 'fast-1x' && 'Direkomendasikan untuk RAM 6 GB: decode berurutan 1× tanpa seek berulang, stabil & A/V sinkron.'}
+            {speedMode === 'turbo-2x' && 'Mempercepat pemutaran hingga 2×; otomatis turun ke 1× jika antrean encoder/RAM penuh.'}
+            {speedMode === 'mediarecorder' && 'Jalur hardware MediaRecorder langsung (1× durasi video), cocok jika WebCodecs melambat.'}
+          </span>
         </div>
 
         {resolution === '1080p' && !capabilities?.canRecommend1080 && (
@@ -364,7 +407,7 @@ export default function ExportView({
           </div>
 
           <div className="xs mono muted">
-            Engine: {output.engine} · Codec: {output.codec} · Box: {output.headerBox} · Waktu render: {output.elapsedSec} dtk
+            Engine: {output.engine} · Codec: {output.codec} · Box: {output.headerBox} · Waktu: {output.elapsedSec} dtk{output.avgFps ? ` (${output.avgFps} fps)` : ''}{output.seeksPerformed != null ? ` · Seek: ${output.seeksPerformed}×` : ''}
           </div>
 
           <div className="btn-row">
