@@ -107,6 +107,7 @@ export default function App() {
   const [isApproved, setIsApproved] = useState(false);
   const [savedProjects, setSavedProjects] = useState([]);
   const [testChecklist, setTestChecklist] = useState({});
+  const [backendUrl, setBackendUrl] = useState('');
 
   const captureSnapshot = () => ({
     segments,
@@ -157,6 +158,9 @@ export default function App() {
     listProjects().then(setSavedProjects);
     getPref('poco_x6_checklist_v5', {}).then((saved) => {
       if (saved && typeof saved === 'object') setTestChecklist(saved);
+    });
+    getPref('clipforge_backend_url', '').then((saved) => {
+      if (typeof saved === 'string' && saved.trim()) setBackendUrl(saved.trim());
     });
 
     const onOnline = () => setOnline(true);
@@ -492,6 +496,11 @@ export default function App() {
     await savePref('poco_x6_checklist_v5', next);
   };
 
+  const handleChangeBackendUrl = async (nextUrl) => {
+    setBackendUrl(nextUrl);
+    await savePref('clipforge_backend_url', nextUrl);
+  };
+
   return (
     <div className="app-shell">
       <TopBar
@@ -594,6 +603,8 @@ export default function App() {
             testChecklist={testChecklist}
             onToggleTestCheck={handleToggleTestCheck}
             onGoStudio={() => setActiveTab('studio')}
+            backendUrl={backendUrl}
+            onChangeBackendUrl={handleChangeBackendUrl}
           />
         )}
       </main>

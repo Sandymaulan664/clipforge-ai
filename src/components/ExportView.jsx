@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { formatTime } from '../engine/deviceCheck';
 import { buildProductionBriefText, buildSrtFromCues } from '../engine/youtubeHelper';
+import BackendRenderPanel from './BackendRenderPanel';
 
 const POCO_X6_TESTS = [
   { id: 't1', label: 'Muat URL YouTube & putar di YouTube Embedded Player resmi.' },
@@ -21,6 +22,7 @@ const POCO_X6_TESTS = [
   { id: 't5', label: 'Kandidat klip 4 skor, Smart Subtitle, Undo/Redo, & trim berfungsi.' },
   { id: 't6', label: 'Ekspor file .SRT, .JSON, & ringkasan .TXT terunduh dengan benar.' },
   { id: 't7', label: 'PWA terpasang di layar utama HyperOS & terbuka tanpa error.' },
+  { id: 't8', label: 'Opsional: uji koneksi & render MP4 melalui backend Python + FFmpeg.' },
 ];
 
 function triggerDownload(content, fileName, mimeType) {
@@ -55,6 +57,8 @@ export default function ExportView({
   testChecklist,
   onToggleTestCheck,
   onGoStudio,
+  backendUrl,
+  onChangeBackendUrl,
 }) {
   const includedSegments = segments.filter((s) => s.included);
   const totalDuration = includedSegments.reduce((a, s) => a + s.duration, 0);
@@ -252,6 +256,17 @@ export default function ExportView({
           </div>
         )}
       </section>
+
+      {/* Backend Python + FFmpeg (Opsional) */}
+      <BackendRenderPanel
+        backendUrl={backendUrl}
+        onChangeBackendUrl={onChangeBackendUrl}
+        title={title}
+        segments={segments}
+        subtitleCues={subtitleCues}
+        reframeSettings={reframeSettings}
+        transition={transition}
+      />
 
       {/* Riwayat Proyek Lokal */}
       <section className="panel">

@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: clipforge-ai-backend
+    runtime: docker
+    rootDir: backend
+    plan: free
+    region: singapore
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: ALLOWED_ORIGINS
+        value: https://sandymaulan664.github.io
+      - key: FFMPEG_THREADS
+        value: "1"
+      - key: MAX_SOURCE_MB
+        value: "60"
+      - key: MAX_REF_MB
+        value: "20"
+      - key: JOB_TTL_MINUTES
+        value: "30"

@@ -23,3 +23,7 @@ dist-ssr
 *.sln
 *.sw?
 clipforge-ai-dist.zip
+__pycache__/
+*.py[cod]
+.venv/
+
